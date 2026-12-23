@@ -154,6 +154,18 @@ final class NotchState: ObservableObject {
         updateProgress != nil || replyCompose != nil || !devReadyAlerts.isEmpty
     }
 
+    /// The question a typed digit would answer: the top one, and only while
+    /// it can be seen. Both an update and the composer are drawn over it.
+    var questionOnScreen: DevReadyAlert? {
+        Self.questionOnScreen(alerts: devReadyAlerts, compose: replyCompose, update: updateProgress)
+    }
+
+    static func questionOnScreen(alerts: [DevReadyAlert], compose: ReplyComposeState?,
+                                 update: UpdateProgress?) -> DevReadyAlert? {
+        guard compose == nil, update == nil else { return nil }
+        return DevReadyAlert.focusedQuestion(in: alerts)
+    }
+
     func setExpanded(_ expanded: Bool) {
         if expanded {
             collapseWorkItem?.cancel()

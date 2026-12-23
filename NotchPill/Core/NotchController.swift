@@ -299,11 +299,11 @@ final class NotchController {
             .store(in: &cancellables)
 
         // A click on the pill offers the keyboard to the question it shows and
-        // no other. When a new one arrives on top, or the one there is answered
-        // or times out, the next digit typed was not meant for its successor.
-        state.$devReadyAlerts
-            .map { alerts in
-                var question = DevReadyAlert.focusedQuestion(in: alerts)
+        // no other. When a new one arrives on top, or the one there is answered,
+        // times out or is covered, the next digit typed was not meant for it.
+        Publishers.CombineLatest3(state.$devReadyAlerts, state.$replyCompose, state.$updateProgress)
+            .map { alerts, compose, update in
+                var question = NotchState.questionOnScreen(alerts: alerts, compose: compose, update: update)
                 // Filled in after it arrives; the question itself is the same.
                 question?.agentMessage = nil
                 return question
@@ -1991,13 +1991,13 @@ final class NotchController {
 
     private func handleWaitingQuestionKey(_ event: NSEvent) -> Bool {
         // While a card is still capturing, the key was typed for that card.
-        guard state.replyCompose == nil, keyboardCaptureObserver == nil else { return false }
+        guard keyboardCaptureObserver == nil else { return false }
         // Cmd/Ctrl shortcuts belong to the frontmost app; Option is used by
         // the dictation hotkey. Don't steal those for 1/2/3/o.
         if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
             return false
         }
-        guard let alert = DevReadyAlert.focusedQuestion(in: state.devReadyAlerts),
+        guard let alert = state.questionOnScreen,
               let parsed = alert.parsedQuestion else { return false }
 
         if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {

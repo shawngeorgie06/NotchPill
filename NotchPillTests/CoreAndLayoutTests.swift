@@ -2842,6 +2842,20 @@ struct NotchHoverSequencingTests {
         #expect(state.deckIsCovered)
     }
 
+    @Test("a question drawn over by an update or the composer takes no typed answer")
+    func coveredQuestionIsNotAnswerable() {
+        let state = NotchState()
+        let question = DevReadyAlert(title: "Permission needed", kind: .waiting)
+        state.enqueueWaiting(question)
+        #expect(state.questionOnScreen?.id == question.id)
+        state.updateProgress = UpdateProgress(version: "9.9", phase: .downloading, fraction: 0.5)
+        #expect(state.questionOnScreen == nil)
+        state.updateProgress = nil
+        #expect(state.questionOnScreen?.id == question.id)
+        state.beginReply(to: question)
+        #expect(state.questionOnScreen == nil)
+    }
+
     @Test("re-hovering mid-collapse cancels the pending finalisation")
     func reHoverCancelsCollapse() async throws {
         let state = NotchState()

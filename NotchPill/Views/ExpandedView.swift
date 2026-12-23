@@ -61,6 +61,11 @@ struct ExpandedView: View {
         .onChange(of: showingDeckPicker) { _, showing in
             actions.showingDeckOverview(showing)
         }
+        .onChange(of: state.isExpanded) { _, expanded in
+            // Hovering back before the pill finished closing. The overview
+            // closed with it, and no longer has the keyboard that Esc needs.
+            if expanded, showingDeckPicker { closeDeckPicker() }
+        }
         .onDisappear {
             if showingDeckPicker { actions.showingDeckOverview(false) }
         }
