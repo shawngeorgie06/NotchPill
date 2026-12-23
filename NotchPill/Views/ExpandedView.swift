@@ -43,10 +43,8 @@ struct ExpandedView: View {
         .clipped()
         .animation(NotchMotion.page(reduceMotion: reduceMotion), value: activities.isEmpty)
         .animation(NotchMotion.page(reduceMotion: reduceMotion), value: activities.count > 1)
-        .onChange(of: activities.map(\.id)) { _, ids in
-            drawnPositions.retain(ids)
-        }
         .onChange(of: activityKinds) { _, kinds in
+            drawnPositions.retain(kinds)
             swipe.kindsChanged(to: kinds)
             state.reconcileExpandedDeck(kinds: kinds)
             if kinds.isEmpty, showingDeckPicker { closeDeckPicker() }
@@ -141,6 +139,8 @@ struct ExpandedView: View {
             // and play its entrance again.
             ForEach(cards) { card in
                 activityCard(at: card.index, width: width, height: height)
+                    .deckCardSubject(id: card.activity.id, transition: pageTransition,
+                                     whileSwiping: swipe.isDragging || swipe.isSettling)
                     .deckCardOffset(x: card.x, followsDrag: swipe.isDragging,
                                     reduceMotion: reduceMotion, id: card.id, drawn: drawnPositions,
                                     dragPlacement: swipe.dragPlacement, releasePlacement: placement)
@@ -151,18 +151,12 @@ struct ExpandedView: View {
         }
         .frame(width: width, height: height, alignment: .top)
         .animation(NotchMotion.swap(),
-                   value: activities.indices.contains(page) ? activities[page].id : nil)
+                   value: activities.indices.contains(page) ? activities[page].kind : nil)
     }
 
-    private struct VisibleCard: Identifiable {
-        let id: String
-        let index: Int
-        let x: CGFloat
-    }
-
-    private func visibleCards(width: CGFloat) -> [VisibleCard] {
+    private func visibleCards(width: CGFloat) -> [DeckCardPlacement] {
         swipe.placements(kinds: activityKinds, selected: clampedPage, width: width).map {
-            VisibleCard(id: activities[$0.index].id, index: $0.index, x: $0.x)
+            DeckCardPlacement(activity: activities[$0.index], index: $0.index, x: $0.x)
         }
     }
 
@@ -285,7 +279,7 @@ struct ExpandedView: View {
     /// but which one is being pulled in is still followed.
     private func followDrag(_ distance: CGFloat, width: CGFloat) {
         if !swipe.isDragging {
-            dragOrigin = reduceMotion ? nil : drawnPositions.position(for: activities[clampedPage].id) ?? 0
+            dragOrigin = reduceMotion ? nil : drawnPositions.position(for: activities[clampedPage].kind) ?? 0
         }
         let offset = dragOrigin.map { origin in
             DeckSwipe.dragOffset(distance, from: origin, page: clampedPage,
@@ -409,6 +403,15 @@ struct ExpandedView: View {
     }
 }
 
+/// The moving page keeps its placement when its song, app, or meeting changes.
+struct DeckCardPlacement: Identifiable {
+    let activity: ExpandedActivity
+    let index: Int
+    let x: CGFloat
+
+    var id: String { activity.kind }
+}
+
 /// Where each card was last drawn. Deliberately not observed: it changes on
 /// every frame of a slide.
 final class DrawnCardPositions: Sendable {
@@ -466,6 +469,14 @@ struct DeckReleasePlacement: Sendable {
 }
 
 extension View {
+    func deckCardSubject(id: String, transition: AnyTransition, whileSwiping: Bool) -> some View {
+        ZStack(alignment: .top) {
+            self.id(id)
+                .transition(transition)
+        }
+        .animation(whileSwiping ? nil : NotchMotion.swap(), value: id)
+    }
+
     func deckCardOffset(x: CGFloat, followsDrag: Bool, reduceMotion: Bool,
                         id: String, drawn: DrawnCardPositions, dragPlacement: Int? = nil,
                         releasePlacement: DeckReleasePlacement? = nil) -> some View {

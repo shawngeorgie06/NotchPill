@@ -387,48 +387,154 @@ struct DeckCardMotionTests {
         let model = FlickModel()
         let window = Self.render(FlickDeck(model: model))
         defer { window.close() }
-        try await Self.wait(in: window) { model.x("a") == 0 }
+        try await Self.wait(in: window) { model.x("clock") == 0 }
         model.swipe.drag(to: -90, side: 1, kinds: model.cards, selected: 0)
-        try await Self.wait(in: window) { model.x("a") == -90 && model.x("b") == 310 }
+        try await Self.wait(in: window) { model.x("clock") == -90 && model.x("media") == 310 }
         _ = model.release(velocity: -300)
-        try await Self.wait(in: window) { (80 ... 240).contains(model.x("b")) }
-        let pickup = model.x("b") - 20
+        try await Self.wait(in: window) { (80 ... 240).contains(model.x("media")) }
+        let pickup = model.x("media") - 20
 
         // Deliver the drag and its release synchronously. No drag frame can
         // have reached card placement between these two writes.
         model.swipe.drag(to: pickup, side: -1, kinds: model.cards, selected: 1, takingOver: true)
         let flick = model.release(velocity: -600)
         #expect(model.swipe.pendingRelease?.generation == flick)
+        model.activities[1] = Self.track("Second")
         if reverses { model.selected -= 1 }
 
         try await Self.wait(in: window) {
             guard let started = model.startedGeneration, started >= flick else { return false }
-            return model.x("b") < pickup - 1
+            return model.x("media") < pickup - 1
         }
         #expect((model.startedGeneration == flick) == !reverses)
         #expect(model.swipe.destination(width: 400) == (reverses ? 0 : -400))
-        #expect(model.acknowledged == ["a": pickup - 400, "b": pickup, "c": pickup + 400])
-        #expect(abs(model.x("b") - model.x("a") - 400) < 0.1)
-        #expect(abs(model.x("c") - model.x("b") - 400) < 0.1)
+        #expect(model.acknowledged == ["clock": pickup - 400, "media": pickup, "volume": pickup + 400])
+        #expect(abs(model.x("media") - model.x("clock") - 400) < 0.1)
+        #expect(abs(model.x("volume") - model.x("media") - 400) < 0.1)
+    }
+
+    @Test("switching tracks replaces the song in place during a released swipe")
+    func trackChangeDuringSlide() async throws {
+        let model = FlickModel()
+        let first = model.activities[1]
+        let second = Self.track("Second")
+        let third = Self.track("Third")
+        let window = Self.render(FlickDeck(model: model))
+        defer { window.close() }
+        try await Self.wait(in: window) { model.x("clock") == 0 }
+        model.swipe.drag(to: -90, side: 1, kinds: model.cards, selected: 0)
+        try await Self.wait(in: window) { model.x("media") == 310 }
+        let generation = model.release(velocity: -300)
+        try await Self.wait(in: window) { (80 ... 240).contains(model.x("media")) }
+        let approaching = model.x("media")
+
+        model.activities[1] = second
+        try await Self.wait(in: window) { model.subjectsShown.contains(second.id) && model.x("media").isFinite }
+        #expect(model.swipe.isSettling)
+        #expect(abs(model.x("media") - approaching) < 0.1)
+        #expect(abs(model.x("media") - model.x("clock") - 400) < 0.1)
+
+        model.reduceMotion = true
+        model.swipe.finish(generation)
+        try await Self.wait(in: window) { model.x("media") == 0 }
+        model.reduceMotion = false
+        model.activities[1] = third
+        try await Self.wait(in: window) { model.subjectsShown.contains(third.id) }
+        #expect(model.subjectsShown.filter { [first.id, second.id, third.id].contains($0) }
+                == [first.id, second.id, third.id])
+    }
+
+    @Test("the first track change after swiping to Media crossfades the old song")
+    func trackCrossfadesAfterSlide() async throws {
+        let model = FlickModel(samplesRelease: false)
+        let window = Self.render(FlickDeck(model: model))
+        defer { window.close() }
+        try await Self.wait(in: window) { model.x("clock") == 0 }
+        model.swipe.drag(to: -90, side: 1, kinds: model.cards, selected: 0)
+        try await Self.wait(in: window) { model.x("media") == 310 }
+        _ = model.release(velocity: -300)
+        try await Self.wait(in: window) { !model.swipe.isSettling && abs(model.x("media")) < 0.1 }
+        let oldSong = Self.songMarkers(in: window).red
+        #expect(oldSong > 0.4)
+
+        model.activities[1] = Self.track("Second")
+        try await Self.wait(in: window) { Self.songMarkers(in: window).green > 0.15 }
+        let blend = Self.songMarkers(in: window)
+        #expect(blend.red > 0.1)
+        #expect(blend.red < oldSong * 0.9)
+    }
+
+    @Test("a track change on the outgoing Media card draws only the new song")
+    func outgoingTrackSwapsImmediately() async throws {
+        let model = FlickModel()
+        model.selected = 1
+        let window = Self.render(FlickDeck(model: model))
+        defer { window.close() }
+        try await Self.wait(in: window) { model.x("media") == 0 }
+        model.swipe.drag(to: -90, side: 1, kinds: model.cards, selected: 1)
+        try await Self.wait(in: window) { model.x("media") == -90 }
+        _ = model.release(velocity: -300)
+        try await Self.wait(in: window) { (-325 ... -165).contains(model.x("media")) }
+        let before = model.x("media")
+        #expect(Self.songMarkers(in: window).red > 0.4)
+
+        withAnimation(NotchMotion.swap()) {
+            model.activities[1] = Self.track("Second")
+        }
+        try await Self.wait(in: window) { Self.songMarkers(in: window).green > 0.15 }
+        #expect(Self.songMarkers(in: window).red < 0.02)
+        #expect(abs(model.x("media") - before) < 0.1)
+    }
+
+    private static func songMarkers(in window: NSWindow) -> (red: CGFloat, green: CGFloat) {
+        guard let host = window.contentView,
+              let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return (0, 0) }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        for x in 0..<bitmap.pixelsWide {
+            guard let pixel = bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB) else { continue }
+            red = max(red, pixel.redComponent - max(pixel.greenComponent, pixel.blueComponent))
+            green = max(green, pixel.greenComponent - max(pixel.redComponent, pixel.blueComponent))
+        }
+        return (red, green)
+    }
+
+    private static func track(_ title: String) -> ExpandedActivity {
+        .media(NowPlaying(title: title, artist: "Band", isPlaying: true))
     }
 
     @MainActor
     private final class FlickModel: ObservableObject {
         @Published var swipe = DeckSwipe()
         @Published var selected = 0
-        let cards = ["a", "b", "c"]
+        @Published var activities: [ExpandedActivity] = [.clock, track("First"), .volume(40)]
+        @Published var reduceMotion = false
         let drawn = DrawnCardPositions()
         var startedGeneration: Int?
         var acknowledged: [String: CGFloat] = [:]
+        var subjectsShown: [String] = []
+        private let samplesRelease: Bool
 
-        var placements: [(index: Int, x: CGFloat)] {
-            swipe.placements(kinds: cards, selected: selected, width: 400)
+        init(samplesRelease: Bool = true) {
+            self.samplesRelease = samplesRelease
         }
 
-        func x(_ card: String) -> CGFloat { drawn.position(for: card) ?? .nan }
+        var cards: [String] { activities.map(\.kind) }
+
+        var placements: [DeckCardPlacement] {
+            swipe.placements(kinds: cards, selected: selected, width: 400).map {
+                DeckCardPlacement(activity: activities[$0.index], index: $0.index, x: $0.x)
+            }
+        }
+
+        func x(_ kind: String) -> CGFloat {
+            guard let card = placements.first(where: { $0.activity.kind == kind }) else { return .nan }
+            return drawn.position(for: card.id) ?? .nan
+        }
 
         func release(velocity: CGFloat) -> Int {
-            let queued = swipe.needsReleasePlacement(cards: placements.map { cards[$0.index] }, drawn: drawn)
+            let queued = swipe.needsReleasePlacement(cards: placements.map(\.id), drawn: drawn)
             let generation = swipe.settle(from: cards[selected], to: cards[selected + 1], direction: 1,
                                           pendingVelocity: queued ? velocity : nil)
             selected += 1
@@ -447,8 +553,13 @@ struct DeckCardMotionTests {
             let spring = NotchMotion.pageRelease(from: swipe.offset, to: destination,
                                                   velocity: velocity, reduceMotion: false)
             startedGeneration = generation
-            withAnimation(Animation(SpringFrame(spring: spring, sampleTime: 0.12))) {
+            let animation = samplesRelease ? Animation(AnimationFrame(base: spring, sampleTime: 0.12)) : spring
+            withAnimation(animation, completionCriteria: .logicallyComplete) {
                 swipe.startSlide(generation, to: destination)
+            } completion: {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { self.swipe.finish(generation) }
             }
         }
     }
@@ -458,19 +569,53 @@ struct DeckCardMotionTests {
 
         var body: some View {
             let placements = model.placements
-            let ids = placements.map { model.cards[$0.index] }
+            let ids = placements.map(\.id)
             let release = model.swipe.pendingRelease.map {
                 DeckReleasePlacement(generation: $0.generation, cards: ids, onDrawn: model.acknowledge)
             }
             ZStack {
-                ForEach(placements, id: \.index) { card in
-                    Color.red.frame(width: 400, height: 40)
+                ForEach(placements) { card in
+                    subject(card.activity)
+                        .frame(width: 400, height: 40, alignment: .leading)
+                        .onAppear { model.subjectsShown.append(card.activity.id) }
+                        .deckCardSubject(id: card.activity.id,
+                                         transition: AnyTransition(SampledSongTransition()),
+                                         whileSwiping: model.swipe.isDragging || model.swipe.isSettling)
                         .deckCardOffset(x: card.x, followsDrag: model.swipe.isDragging,
-                                        reduceMotion: false, id: model.cards[card.index], drawn: model.drawn,
+                                        reduceMotion: model.reduceMotion, id: card.id, drawn: model.drawn,
                                         dragPlacement: model.swipe.dragPlacement, releasePlacement: release)
                 }
             }
             .frame(width: 420, height: 40)
+            .background(.black)
+        }
+
+        @ViewBuilder
+        private func subject(_ activity: ExpandedActivity) -> some View {
+            if case .media(let track) = activity {
+                let first = track.title == "First"
+                (first ? Color(red: 1, green: 0, blue: 0) : Color(red: 0, green: 1, blue: 0))
+                    .frame(width: 12, height: 20)
+                    .offset(x: first ? 330 : 370)
+            } else {
+                Color.black
+            }
+        }
+    }
+
+    /// Sample the configured transition only when the subject's transaction
+    /// actually animates. The incoming and outgoing colors remain inspectable
+    /// even if the test misses a display deadline.
+    private struct SampledSongTransition: Transition {
+        func body(content: Content, phase: TransitionPhase) -> some View {
+            content.transaction { transaction in
+                if let animation = transaction.animation {
+                    transaction.animation = Animation(AnimationFrame(base: animation, sampleTime: 0.03))
+                }
+            } body: { view in
+                view.opacity(phase.isIdentity ? 1 : 0)
+                    .offset(x: phase == .willAppear ? NotchMotion.swapShift : 0)
+            }
         }
     }
 
@@ -497,25 +642,25 @@ struct DeckCardMotionTests {
         }
     }
 
-    /// Keep a frame of the real spring in flight until another transaction
+    /// Keep a frame of the real curve in flight until another transaction
     /// takes it over, even when the test resumes after a display deadline.
-    private struct SpringFrame: CustomAnimation {
-        let spring: Animation
+    private struct AnimationFrame: CustomAnimation {
+        let base: Animation
         let sampleTime: TimeInterval
 
         func animate<Value: VectorArithmetic>(value: Value, time: TimeInterval,
                                               context: inout AnimationContext<Value>) -> Value? {
-            spring.animate(value: value, time: sampleTime, context: &context)
+            base.animate(value: value, time: sampleTime, context: &context)
         }
 
         func velocity<Value: VectorArithmetic>(value: Value, time: TimeInterval,
                                                context: AnimationContext<Value>) -> Value? {
-            spring.velocity(value: value, time: sampleTime, context: context)
+            base.velocity(value: value, time: sampleTime, context: context)
         }
 
         func shouldMerge<Value: VectorArithmetic>(previous: Animation, value: Value, time: TimeInterval,
                                                   context: inout AnimationContext<Value>) -> Bool {
-            spring.shouldMerge(previous: previous, value: value, time: time, context: &context)
+            base.shouldMerge(previous: previous, value: value, time: time, context: &context)
         }
     }
 
@@ -554,7 +699,7 @@ struct DeckCardMotionTests {
 
         func move(to x: CGFloat, sampleTime: TimeInterval = 0.12) {
             let spring = NotchMotion.pageRelease(from: self.x, to: x, velocity: 0, reduceMotion: false)
-            withAnimation(Animation(SpringFrame(spring: spring, sampleTime: sampleTime))) {
+            withAnimation(Animation(AnimationFrame(base: spring, sampleTime: sampleTime))) {
                 model.followsDrag = false
                 model.x = x
             }
