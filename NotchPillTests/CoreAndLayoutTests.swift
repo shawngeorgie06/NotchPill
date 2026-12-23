@@ -2810,7 +2810,10 @@ struct NotchHoverSequencingTests {
 
     @Test("under reduce motion the chips are not held back for an unseen spring")
     func reducedMotionCollapseIsPrompt() async throws {
-        #expect(NotchState.collapseDuration(reduceMotion: true) < 0.1)
+        // Long enough for the card to finish fading, and no longer.
+        let reduced = NotchState.collapseDuration(reduceMotion: true)
+        #expect(reduced >= NotchMotion.reducedRevealDuration)
+        #expect(reduced <= NotchMotion.reducedRevealDuration + 0.05)
         #expect(NotchState.collapseDuration(reduceMotion: false) == NotchState.hoverAnimationDuration)
         let state = NotchState()
         state.prefersReducedMotion = { true }

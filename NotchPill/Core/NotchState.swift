@@ -14,11 +14,11 @@ final class NotchState: ObservableObject {
     /// short the animation it is waiting for.
     static let hoverAnimationDuration: TimeInterval = NotchMotion.surfaceSettleDuration
 
-    /// How long a collapse keeps the expanded tree. Under Reduce Motion the
-    /// surface closes at once, so waiting out a spring nobody sees would leave
-    /// an empty pill where the chips belong.
+    /// How long a collapse keeps the expanded tree. Under Reduce Motion that is
+    /// its fade and a frame to finish it: any less cuts the fade off, and
+    /// waiting out a spring nobody sees would leave a gap before the chips.
     static func collapseDuration(reduceMotion: Bool) -> TimeInterval {
-        reduceMotion ? 0.05 : hoverAnimationDuration
+        reduceMotion ? NotchMotion.reducedRevealDuration + 0.02 : hoverAnimationDuration
     }
 
     /// Read at each collapse, so a change in System Settings applies at once.

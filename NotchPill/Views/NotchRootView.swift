@@ -87,7 +87,16 @@ struct NotchRootView: View {
     /// The background and every expanded content mask use this same progress.
     private var surfaceProgress: CGFloat {
         if !state.renderedDevReadyAlerts.isEmpty { return state.devReadyPresentation }
+        // Reduce Motion keeps the surface at full size and fades it instead.
+        if reduceMotion { return 1 }
         return (state.isExpanded || state.isCollapsing) ? state.expansionProgress : 1
+    }
+
+    /// Whether the hover card is fading in place rather than growing.
+    private var fadesInPlace: Bool {
+        reduceMotion && (state.isExpanded || state.isCollapsing)
+            && state.renderedDevReadyAlerts.isEmpty
+            && state.updateProgress == nil && state.replyCompose == nil
     }
 
     private var peekReplacementAnimation: Animation? {
@@ -156,10 +165,9 @@ struct NotchRootView: View {
     /// and the chips only return when the collapse finalises, so this branch
     /// is reached only by a leave that lands before the opening's first frame.
     static func chipCrossfade(opening: Bool, reduceMotion: Bool) -> Animation {
-        if reduceMotion { return .linear(duration: 0.01) }
-        return opening
-            ? NotchMotion.chipsYield(reduceMotion: false)
-            : NotchMotion.chipsReturn(reduceMotion: false)
+        opening
+            ? NotchMotion.chipsYield(reduceMotion: reduceMotion)
+            : NotchMotion.chipsReturn(reduceMotion: reduceMotion)
     }
 
     /// Collapse finalisation happens after the hover transaction has ended.
@@ -174,8 +182,12 @@ struct NotchRootView: View {
         ZStack(alignment: .top) {
             if state.isExpanded || state.isCollapsing || !state.renderedDevReadyAlerts.isEmpty || state.updateProgress != nil || state.replyCompose != nil {
                 expandedBackground
+                    .modifier(ReducedSurfaceFade(progress: fadesInPlace ? state.expansionProgress : 1,
+                                                 reduceMotion: reduceMotion))
+                    .transition(fadesInPlace ? .identity : .opacity)
             } else {
                 collapsedBackground
+                    .transition(reduceMotion ? Self.chipTransition(reduceMotion: true) : .opacity)
             }
         }
         .overlay(alignment: .top) {
@@ -213,7 +225,7 @@ struct NotchRootView: View {
                                             reduceMotion: reduceMotion))
                     .animation(reduceMotion ? NotchMotion.reducedReveal() : expandAnimation,
                                value: state.expansionProgress)
-                    .mask(growingSurfaceMask(progress: state.expansionProgress))
+                    .mask(growingSurfaceMask(progress: surfaceProgress))
                     .transition(.identity)
                     // The closing tail is only a picture of the card. Nothing
                     // in it may take a click, a drop or VoiceOver focus.

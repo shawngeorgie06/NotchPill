@@ -888,11 +888,11 @@ struct NotchSurfaceMotionTests {
         let end = NotchMotion.surfaceTime(reaching: Double(NotchMotion.revealEnd))
         #expect(NotchMotion.chipsYield(reduceMotion: false)
                 == Animation.easeInOut(duration: end - start).delay(start))
-        #expect(NotchMotion.chipsYield(reduceMotion: true) == Animation.linear(duration: 0.01))
+        #expect(NotchMotion.chipsYield(reduceMotion: true) == NotchMotion.reducedReveal())
         #expect(NotchRootView.chipCrossfade(opening: true, reduceMotion: false)
                 == NotchMotion.chipsYield(reduceMotion: false))
         #expect(NotchRootView.chipCrossfade(opening: true, reduceMotion: true)
-                == Animation.linear(duration: 0.01))
+                == NotchMotion.reducedReveal())
     }
 
     /// Records every value SwiftUI renders an animated progress at.

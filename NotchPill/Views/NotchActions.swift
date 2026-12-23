@@ -49,6 +49,8 @@ struct NotchActions {
     /// shortcuts so space and the arrows reach the field instead of skipping
     /// tracks and changing the volume.
     var captureKeyboard: (Bool) -> Void = { _ in }
+    /// Ends a capture whose card is no longer the one showing.
+    var endCardCapture: () -> Void = {}
 
     static let noop = NotchActions(
         togglePlayPause: {}, next: {}, previous: {},

@@ -249,6 +249,16 @@ final class NotchController {
             .sink { [weak self] progress in self?.state.updateProgress = progress }
             .store(in: &cancellables)
 
+        // Nothing the pill draws from observes the terminal store, because its
+        // output would redraw everything. Focus has to arrive at once, though:
+        // until the card hears of it, keys miss the shell and Space plays music.
+        TerminalStore.shared.$isFocused
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.state.objectWillChange.send() }
+            .store(in: &cancellables)
+
         // Pause auto-dismiss and take key focus while the reply composer is open.
         state.$replyCompose
             .receive(on: RunLoop.main)
@@ -276,7 +286,11 @@ final class NotchController {
             .removeDuplicates()
             .filter { !$0 }
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.returnKeyboardIfIdle() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                if !self.state.isExpanded { self.endCardCapture() }
+                self.returnKeyboardIfIdle()
+            }
             .store(in: &cancellables)
     }
 
@@ -362,7 +376,8 @@ final class NotchController {
             },
             undoShelfFiling: { [weak self] in self?.shelf.undoLastFiling() },
             holdNotchOpen: { [weak self] hold in self?.setInteractionHold(hold) },
-            captureKeyboard: { [weak self] on in self?.setKeyboardCapture(on) }
+            captureKeyboard: { [weak self] on in self?.setKeyboardCapture(on) },
+            endCardCapture: { [weak self] in self?.endCardCapture() }
         )
         return NotchRootView(state: state, shelf: shelf, timer: TimerStore.shared, metrics: metrics, actions: actions)
     }
@@ -1139,6 +1154,12 @@ final class NotchController {
         // The reply composer suspends these too. Honour whichever still wants
         // them suspended rather than clobbering the other's state.
         hotZoneKeys.suspended = on || state.replyCompose != nil
+        // Before the hold: releasing that may hand the keyboard back, which
+        // waits for any capture to be over.
+        if !on, let observer = keyboardCaptureObserver {
+            NotificationCenter.default.removeObserver(observer)
+            keyboardCaptureObserver = nil
+        }
         setInteractionHold(on)
         if on {
             window?.makeKeyAndOrderFront(nil)
@@ -1146,16 +1167,20 @@ final class NotchController {
                 keyboardCaptureObserver = NotificationCenter.default.addObserver(
                     forName: NSWindow.didResignKeyNotification, object: window, queue: .main
                 ) { [weak self] _ in
-                    Task { @MainActor in
-                        ClipboardStore.shared.endSearch()
-                        self?.setKeyboardCapture(false)
-                    }
+                    Task { @MainActor in self?.endCardCapture() }
                 }
             }
-        } else if let observer = keyboardCaptureObserver {
-            NotificationCenter.default.removeObserver(observer)
-            keyboardCaptureObserver = nil
         }
+    }
+
+    /// Ends whichever card's capture is running, on the card as well as here.
+    /// For everything that takes the card away without its own close button:
+    /// another page, the overview, the pill closing, a click elsewhere.
+    private func endCardCapture() {
+        guard keyboardCaptureObserver != nil else { return }
+        ClipboardStore.shared.endSearch()
+        TerminalStore.shared.setFocused(false)
+        setKeyboardCapture(false)
     }
 
     private var keyboardCaptureObserver: NSObjectProtocol?
@@ -1193,6 +1218,9 @@ final class NotchController {
             pillEngaged = true
         } else {
             pointerExitedHot()
+            // The pill may have closed while it was held. Next turn, so a
+            // menu's action can take a hold of its own first.
+            DispatchQueue.main.async { [weak self] in self?.returnKeyboardIfIdle() }
         }
     }
 
@@ -1215,12 +1243,8 @@ final class NotchController {
         if expandHoverScreenRect().contains(mouse) {
             return
         }
-        if isPointerInBrowserFlank(mouse) {
-            expandWorkItem?.cancel()
-            expandWorkItem = nil
-            return
-        }
-
+        // The browser flank only keeps the pill from opening. Leaving toward a
+        // tab is still leaving.
         expandWorkItem?.cancel()
         expandWorkItem = nil
         collapseWorkItem?.cancel()
@@ -1242,9 +1266,6 @@ final class NotchController {
             }
             if self.pillEngaged,
                self.expandedInteractionRect().insetBy(dx: -14, dy: -12).contains(mouse) {
-                return
-            }
-            if self.isPointerInBrowserFlank(mouse) {
                 return
             }
             if Self.logHover { print("HOVER collapse fired @\(String(format: "%.3f", Date().timeIntervalSince1970))") }

@@ -77,9 +77,10 @@ enum NotchMotion {
     /// show which way the deck moved without carrying copy across the island.
     static let swapShift: CGFloat = 24
 
-    /// Expanded content arriving under Reduce Motion. The surface itself is
-    /// already full size, so this is purely the copy fading in.
-    static func reducedReveal() -> Animation { .easeOut(duration: 0.18) }
+    /// The hover's handoff under Reduce Motion, both ways: nothing changes
+    /// size, so the card, its surface and the chips only trade opacity.
+    static func reducedReveal() -> Animation { .easeOut(duration: reducedRevealDuration) }
+    static let reducedRevealDuration: TimeInterval = 0.18
 
     /// The side of the island a surface spring carries.
     enum SurfaceAxis { case width, height }
@@ -211,7 +212,7 @@ enum NotchMotion {
     /// clear to opaque, so the two cross-fade: earlier leaves an empty pill,
     /// later stacks both sets of text on top of each other.
     static func chipsYield(reduceMotion: Bool) -> Animation {
-        if reduceMotion { return floor }
+        if reduceMotion { return reducedReveal() }
         let start = surfaceTime(reaching: Double(revealStart))
         let end = surfaceTime(reaching: Double(revealEnd))
         return .easeInOut(duration: end - start).delay(start)
@@ -279,7 +280,26 @@ struct SurfaceReveal: ViewModifier, Animatable {
             // Always applied, at zero once settled: adding and removing the
             // modifier would change the view's identity and reset its state.
             .blur(radius: NotchMotion.arrivalBlur * (1 - focus))
-            .opacity(NotchMotion.contentOpacity(surfaceProgress: progress))
+            // Without a growing surface to make room there is nothing to wait
+            // for, so the reduced fade is the progress itself.
+            .opacity(reduceMotion ? Double(min(1, max(0, progress)))
+                     : NotchMotion.contentOpacity(surfaceProgress: progress))
+    }
+}
+
+/// Fades the expanded surface in place of growing it, for Reduce Motion.
+struct ReducedSurfaceFade: ViewModifier {
+    let progress: CGFloat
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content
+                .opacity(Double(progress))
+                .animation(NotchMotion.reducedReveal(), value: progress)
+        } else {
+            content
+        }
     }
 }
 
