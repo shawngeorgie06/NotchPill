@@ -712,6 +712,12 @@ extension DevReadyAlert {
             return (lhs.createdAt ?? 0) > (rhs.createdAt ?? 0)
         }
     }
+
+    /// The question drawn at the top, which is the one a typed digit answers.
+    /// Never a queued one: two questions often offer the same digits.
+    static func focusedQuestion(in alerts: [DevReadyAlert]) -> DevReadyAlert? {
+        focusOrdered(alerts).first { $0.kind == .waiting }
+    }
 }
 
 extension Notification.Name {

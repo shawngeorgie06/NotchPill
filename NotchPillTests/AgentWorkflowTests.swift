@@ -43,6 +43,17 @@ struct FocusedActivityTests {
         #expect(DevReadyAlert.focusOrdered([finished, waiting]).first?.id == waiting.id)
     }
 
+    @Test("typed answers go to the question on top, not the oldest")
+    func focusedQuestionMatchesDisplay() {
+        let older = DevReadyAlert(title: "older", kind: .waiting, createdAt: 10)
+        let newer = DevReadyAlert(title: "newer", kind: .waiting, createdAt: 20)
+        let finished = DevReadyAlert(title: "done", kind: .finished, createdAt: 30)
+        let alerts = [older, newer, finished]
+        #expect(DevReadyAlert.focusedQuestion(in: alerts)?.id == newer.id)
+        #expect(DevReadyAlert.focusOrdered(alerts).first?.id == newer.id)
+        #expect(DevReadyAlert.focusedQuestion(in: [finished]) == nil)
+    }
+
     @Test("the newest completion leads when nothing needs attention")
     func newestFinishedWins() {
         let older = DevReadyAlert(title: "older", kind: .finished, createdAt: 10)

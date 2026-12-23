@@ -298,6 +298,22 @@ final class NotchController {
             }
             .store(in: &cancellables)
 
+        // A click on the pill offers the keyboard to the question it shows and
+        // no other. When a new one arrives on top, or the one there is answered
+        // or times out, the next digit typed was not meant for its successor.
+        state.$devReadyAlerts
+            .map { alerts in
+                var question = DevReadyAlert.focusedQuestion(in: alerts)
+                // Filled in after it arrives; the question itself is the same.
+                question?.agentMessage = nil
+                return question
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.returnKeyboardIfIdle() }
+            .store(in: &cancellables)
+
         // Every way of closing the pill ends here, so none can forget.
         state.$isExpanded
             .removeDuplicates()
@@ -394,7 +410,8 @@ final class NotchController {
             undoShelfFiling: { [weak self] in self?.shelf.undoLastFiling() },
             holdNotchOpen: { [weak self] hold in self?.setInteractionHold(hold) },
             captureKeyboard: { [weak self] on in self?.setKeyboardCapture(on) },
-            endCardCapture: { [weak self] in self?.endCardCapture() }
+            endCardCapture: { [weak self] in self?.endCardCapture() },
+            showingDeckOverview: { [weak self] showing in self?.setDeckOverview(showing) }
         )
         return NotchRootView(state: state, shelf: shelf, timer: TimerStore.shared, metrics: metrics, actions: actions)
     }
@@ -876,7 +893,8 @@ final class NotchController {
     /// next digit typed as an answer to the waiting question.
     private func returnKeyboardIfIdle() {
         guard let window, window.isKeyWindow, state.replyCompose == nil,
-              !interactionHold, keyboardCaptureObserver == nil else { return }
+              !interactionHold, keyboardCaptureObserver == nil,
+              !overviewHasKeyboard else { return }
         // With NotchPill itself in front (Settings is open), the keyboard
         // belongs to that window rather than to another app.
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
@@ -1206,6 +1224,19 @@ final class NotchController {
         guard keyboardCaptureObserver != nil else { return }
         endCardFields()
         setKeyboardCapture(false)
+    }
+
+    /// The overview takes over the keyboard from a card's field: Esc closes it,
+    /// which only works while the panel is key.
+    private func setDeckOverview(_ showing: Bool) {
+        isShowingDeckOverview = showing
+        if showing { endCardCapture() } else { returnKeyboardIfIdle() }
+    }
+
+    private var isShowingDeckOverview = false
+    /// Not once the pill has closed or something is drawn over the overview.
+    private var overviewHasKeyboard: Bool {
+        isShowingDeckOverview && state.isExpanded && !state.deckIsCovered
     }
 
     private func endCardFields() {
@@ -1966,7 +1997,7 @@ final class NotchController {
         if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
             return false
         }
-        guard let alert = state.devReadyAlerts.first(where: { $0.kind == .waiting }),
+        guard let alert = DevReadyAlert.focusedQuestion(in: state.devReadyAlerts),
               let parsed = alert.parsedQuestion else { return false }
 
         if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {

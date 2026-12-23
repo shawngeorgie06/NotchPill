@@ -50,11 +50,19 @@ struct ExpandedView: View {
         }
         .onChange(of: isSwiping) { _, swiping in
             guard !swiping else { return }
-            cancelDrag(velocity: 0)
-            _ = swipe.takeInterruption()
+            // Next turn: SwiftUI does not promise that `onEnded` has run by
+            // now, and a release has to see the drag as the pointer left it.
+            DispatchQueue.main.async {
+                guard !isSwiping else { return }
+                cancelDrag(velocity: 0)
+                _ = swipe.takeInterruption()
+            }
         }
         .onChange(of: showingDeckPicker) { _, showing in
-            if showing { actions.endCardCapture() }
+            actions.showingDeckOverview(showing)
+        }
+        .onDisappear {
+            if showingDeckPicker { actions.showingDeckOverview(false) }
         }
     }
 
