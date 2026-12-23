@@ -1,4 +1,5 @@
-import CoreGraphics
+import AppKit
+import SwiftUI
 import Testing
 @testable import NotchPill
 
@@ -95,6 +96,52 @@ struct DeckSwipeTests {
         #expect(layout(swipe, Self.deck, selected: "battery") == ["battery": 0])
     }
 
+    @Test("a drag starts from where the moving deck is")
+    func dragPicksUpMovingDeck() {
+        func offset(_ distance: CGFloat, from origin: CGFloat, page: Int) -> CGFloat {
+            DeckSwipe.dragOffset(distance, from: origin, page: page, count: 3, width: 400)
+        }
+        #expect(offset(-20, from: 0, page: 1) == -20)
+        #expect(offset(-20, from: -200, page: 0) == -220)
+        #expect(offset(-20, from: 300, page: 1) == 280)
+        #expect(offset(-390, from: -200, page: 0) == -380)
+        // The last card, still arriving, moves freely until it passes centre.
+        #expect(offset(-20, from: 300, page: 2) == 280)
+        #expect(offset(-320, from: 300, page: 2) == -3)
+        #expect(offset(-20, from: 398, page: 2) == 378)
+        #expect(offset(5, from: -22, page: 2) == -17)
+        #expect(offset(-20, from: -22, page: 2) == -22)
+    }
+
+    @Test("a card still in view on the far side slides out with the rest")
+    func trailingCard() {
+        var swipe = DeckSwipe()
+        // "clock" is still arriving from the right when it is flicked on.
+        swipe.drag(to: 200, side: -1, kinds: Self.deck, selected: 1)
+        let token = swipe.settle(from: "clock", to: "battery", direction: 1)
+        #expect(layout(swipe, Self.deck, selected: "battery")
+                == ["clock": 200, "battery": 600, "media": -200])
+        swipe.finish(token)
+        #expect(layout(swipe, Self.deck, selected: "battery") == ["battery": 0])
+    }
+
+    @Test("turning on Reduce Motion lands a slide and stills a held drag")
+    func reduceMotionMidSwipe() {
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, side: 1, kinds: Self.deck, selected: 0)
+        swipe.stopMoving()
+        #expect(swipe.isDragging)
+        #expect(layout(swipe, Self.deck, selected: "media") == ["media": 0])
+        #expect(interrupted(&swipe) == false)
+        let token = swipe.settle(from: "media", to: "clock", direction: 1)
+        swipe.offset = -400
+        swipe.stopMoving()
+        #expect(layout(swipe, Self.deck, selected: "clock") == ["clock": 0])
+        swipe.drag(to: 30, side: -1, kinds: Self.deck, selected: 1)
+        swipe.finish(token)
+        #expect(swipe.offset == 30)
+    }
+
     @Test("a second swipe takes over from the first")
     func secondSwipeTakesOver() {
         var swipe = DeckSwipe()
@@ -107,6 +154,51 @@ struct DeckSwipeTests {
         #expect(swipe.leavingKind == "clock")
         swipe.finish(second)
         #expect(!swipe.isSettling)
+    }
+
+    @Test("a release only waits if its interrupted placement has yet to be drawn")
+    func pendingPlacement() throws {
+        let drawn = DrawnCardPositions()
+        let cards = ["media", "clock"]
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, side: 1, kinds: cards, selected: 0)
+        #expect(!swipe.needsReleasePlacement(cards: cards, drawn: drawn))
+
+        _ = swipe.settle(from: "media", to: "clock", direction: 1)
+        swipe.drag(to: 100, side: -1, kinds: cards, selected: 1, takingOver: true)
+        let placement = try #require(swipe.dragPlacement)
+        #expect(swipe.needsReleasePlacement(cards: cards, drawn: drawn))
+        drawn.record(100, for: "clock", placement: placement, release: nil)
+        #expect(swipe.needsReleasePlacement(cards: cards, drawn: drawn))
+        drawn.record(-300, for: "media", placement: placement, release: nil)
+        swipe.drag(to: 95, side: -1, kinds: cards, selected: 1)
+        #expect(!swipe.needsReleasePlacement(cards: cards, drawn: drawn))
+    }
+
+    @Test("a quick arrow reversal replaces the queued release and a third selection discards it")
+    func arrowsDuringQueuedRelease() throws {
+        var swipe = DeckSwipe()
+        swipe.drag(to: 100, side: -1, kinds: Self.deck, selected: 1, takingOver: true)
+        let flick = swipe.settle(from: "clock", to: "battery", direction: 1, pendingVelocity: -600)
+        let initialRelease = swipe.releaseAfterPlacement(flick, selected: "battery")
+        #expect(initialRelease?.velocity == -600)
+
+        let turn = swipe.turnBack(to: "clock")
+        let reverse = try #require(turn)
+        let stale = swipe.releaseAfterPlacement(flick, selected: "clock")
+        let reversedRelease = swipe.releaseAfterPlacement(reverse, selected: "clock")
+        #expect(stale == nil)
+        #expect(reversedRelease?.velocity == 0)
+        #expect(swipe.destination(width: 400) == 0)
+        swipe.startSlide(flick, to: -400)
+        swipe.finish(flick)
+        #expect(swipe.offset == 100)
+
+        swipe.selectionChanged(to: "media")
+        let discarded = swipe.releaseAfterPlacement(reverse, selected: "media")
+        #expect(discarded == nil)
+        swipe.startSlide(reverse, to: -400)
+        #expect(layout(swipe, Self.deck, selected: "media") == ["media": 0])
     }
 
     @Test("a page change mid-drag drops the drag")
@@ -236,5 +328,240 @@ struct DeckSwipeTests {
         swipe.drag(to: -20, side: 1, kinds: ["media", "clock", "battery"], selected: 1)
         swipe.cancel()
         #expect(interrupted(&swipe) == false)
+    }
+}
+
+@MainActor
+@Suite("Drawn deck card motion", .serialized)
+struct DeckCardMotionTests {
+    @Test("the pointer takes over the rendered position of a spring", arguments: [false, true])
+    func dragTakesOver(reverses: Bool) async throws {
+        let fixture = Fixture(x: 0)
+        defer { fixture.window.close() }
+        try await fixture.waitUntil { fixture.x == 0 }
+        fixture.move(to: -180)
+        try await fixture.waitUntil { (-140 ... -55).contains(fixture.x) }
+
+        if reverses {
+            let atTurn = fixture.x
+            fixture.move(to: 0, sampleTime: 0.16)
+            try await fixture.waitUntil { fixture.x > atTurn + 10 && fixture.x < -15 }
+        }
+
+        let pickup = fixture.x
+        let target = DeckSwipe.dragOffset(-20, from: pickup, page: 0, count: 2, width: 400)
+        withAnimation(NotchMotion.swap()) {
+            fixture.model.followsDrag = true
+            fixture.model.x = target
+        }
+        try await fixture.waitUntil { abs(fixture.x - pickup) > 1 }
+        #expect(abs(fixture.x - target) < 0.1)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(abs(fixture.x - target) < 0.1)
+
+        fixture.move(to: -180)
+        try await fixture.waitUntil { fixture.x < target - 2 }
+        #expect(fixture.model.appearances == 1)
+    }
+
+    @Test("Reduce Motion cancels an in-flight spring whose destination already equals zero")
+    func reduceMotionCancelsSpring() async throws {
+        let fixture = Fixture(x: -180)
+        defer { fixture.window.close() }
+        try await fixture.waitUntil { fixture.x == -180 }
+        fixture.move(to: 0)
+        try await fixture.waitUntil { (-140 ... -55).contains(fixture.x) }
+
+        let before = fixture.x
+        fixture.model.reduceMotion = true
+        try await fixture.waitUntil { abs(fixture.x - before) > 1 }
+        #expect(fixture.x == 0)
+        fixture.model.reduceMotion = false
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(fixture.x == 0)
+        #expect(fixture.model.appearances == 1)
+    }
+
+    @Test("a one-update flick draws its pickup before releasing adjacent cards", arguments: [false, true])
+    func oneUpdateFlick(reverses: Bool) async throws {
+        let model = FlickModel()
+        let window = Self.render(FlickDeck(model: model))
+        defer { window.close() }
+        try await Self.wait(in: window) { model.x("a") == 0 }
+        model.swipe.drag(to: -90, side: 1, kinds: model.cards, selected: 0)
+        try await Self.wait(in: window) { model.x("a") == -90 && model.x("b") == 310 }
+        _ = model.release(velocity: -300)
+        try await Self.wait(in: window) { (80 ... 240).contains(model.x("b")) }
+        let pickup = model.x("b") - 20
+
+        // Deliver the drag and its release synchronously. No drag frame can
+        // have reached card placement between these two writes.
+        model.swipe.drag(to: pickup, side: -1, kinds: model.cards, selected: 1, takingOver: true)
+        let flick = model.release(velocity: -600)
+        #expect(model.swipe.pendingRelease?.generation == flick)
+        if reverses { model.selected -= 1 }
+
+        try await Self.wait(in: window) {
+            guard let started = model.startedGeneration, started >= flick else { return false }
+            return model.x("b") < pickup - 1
+        }
+        #expect((model.startedGeneration == flick) == !reverses)
+        #expect(model.swipe.destination(width: 400) == (reverses ? 0 : -400))
+        #expect(model.acknowledged == ["a": pickup - 400, "b": pickup, "c": pickup + 400])
+        #expect(abs(model.x("b") - model.x("a") - 400) < 0.1)
+        #expect(abs(model.x("c") - model.x("b") - 400) < 0.1)
+    }
+
+    @MainActor
+    private final class FlickModel: ObservableObject {
+        @Published var swipe = DeckSwipe()
+        @Published var selected = 0
+        let cards = ["a", "b", "c"]
+        let drawn = DrawnCardPositions()
+        var startedGeneration: Int?
+        var acknowledged: [String: CGFloat] = [:]
+
+        var placements: [(index: Int, x: CGFloat)] {
+            swipe.placements(kinds: cards, selected: selected, width: 400)
+        }
+
+        func x(_ card: String) -> CGFloat { drawn.position(for: card) ?? .nan }
+
+        func release(velocity: CGFloat) -> Int {
+            let queued = swipe.needsReleasePlacement(cards: placements.map { cards[$0.index] }, drawn: drawn)
+            let generation = swipe.settle(from: cards[selected], to: cards[selected + 1], direction: 1,
+                                          pendingVelocity: queued ? velocity : nil)
+            selected += 1
+            if !queued { slide(generation, velocity: velocity) }
+            return generation
+        }
+
+        func acknowledge(_ generation: Int) {
+            guard let release = swipe.releaseAfterPlacement(generation, selected: cards[selected]) else { return }
+            acknowledged = Dictionary(uniqueKeysWithValues: cards.map { ($0, x($0)) })
+            slide(release.generation, velocity: release.velocity)
+        }
+
+        private func slide(_ generation: Int, velocity: CGFloat) {
+            let destination = swipe.destination(width: 400)
+            let spring = NotchMotion.pageRelease(from: swipe.offset, to: destination,
+                                                  velocity: velocity, reduceMotion: false)
+            startedGeneration = generation
+            withAnimation(Animation(SpringFrame(spring: spring, sampleTime: 0.12))) {
+                swipe.startSlide(generation, to: destination)
+            }
+        }
+    }
+
+    private struct FlickDeck: View {
+        @ObservedObject var model: FlickModel
+
+        var body: some View {
+            let placements = model.placements
+            let ids = placements.map { model.cards[$0.index] }
+            let release = model.swipe.pendingRelease.map {
+                DeckReleasePlacement(generation: $0.generation, cards: ids, onDrawn: model.acknowledge)
+            }
+            ZStack {
+                ForEach(placements, id: \.index) { card in
+                    Color.red.frame(width: 400, height: 40)
+                        .deckCardOffset(x: card.x, followsDrag: model.swipe.isDragging,
+                                        reduceMotion: false, id: model.cards[card.index], drawn: model.drawn,
+                                        dragPlacement: model.swipe.dragPlacement, releasePlacement: release)
+                }
+            }
+            .frame(width: 420, height: 40)
+        }
+    }
+
+    @MainActor
+    private final class Model: ObservableObject {
+        @Published var x: CGFloat
+        @Published var followsDrag = false
+        @Published var reduceMotion = false
+        let drawn = DrawnCardPositions()
+        var appearances = 0
+
+        init(x: CGFloat) { self.x = x }
+    }
+
+    private struct Card: View {
+        @ObservedObject var model: Model
+
+        var body: some View {
+            Color.red.frame(width: 20, height: 20)
+                .onAppear { model.appearances += 1 }
+                .deckCardOffset(x: model.x, followsDrag: model.followsDrag,
+                                reduceMotion: model.reduceMotion, id: "card", drawn: model.drawn)
+                .frame(width: 420, height: 40)
+        }
+    }
+
+    /// Keep a frame of the real spring in flight until another transaction
+    /// takes it over, even when the test resumes after a display deadline.
+    private struct SpringFrame: CustomAnimation {
+        let spring: Animation
+        let sampleTime: TimeInterval
+
+        func animate<Value: VectorArithmetic>(value: Value, time: TimeInterval,
+                                              context: inout AnimationContext<Value>) -> Value? {
+            spring.animate(value: value, time: sampleTime, context: &context)
+        }
+
+        func velocity<Value: VectorArithmetic>(value: Value, time: TimeInterval,
+                                               context: AnimationContext<Value>) -> Value? {
+            spring.velocity(value: value, time: sampleTime, context: context)
+        }
+
+        func shouldMerge<Value: VectorArithmetic>(previous: Animation, value: Value, time: TimeInterval,
+                                                  context: inout AnimationContext<Value>) -> Bool {
+            spring.shouldMerge(previous: previous, value: value, time: time, context: &context)
+        }
+    }
+
+    private static func render<Content: View>(_ content: Content) -> NSWindow {
+        let left = NSScreen.screens.map(\.frame.minX).min() ?? 0
+        let bottom = NSScreen.screens.map(\.frame.minY).min() ?? 0
+        let window = NSWindow(contentRect: NSRect(x: left - 1000, y: bottom - 1000, width: 420, height: 40),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: content)
+        window.orderFrontRegardless()
+        return window
+    }
+
+    private static func wait(in window: NSWindow, until condition: () -> Bool,
+                             sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        } while ContinuousClock.now < deadline
+        try #require(condition(), "Timed out waiting for card geometry", sourceLocation: sourceLocation)
+    }
+
+    @MainActor
+    private final class Fixture {
+        let model: Model
+        let window: NSWindow
+        var x: CGFloat { model.drawn.position(for: "card") ?? .nan }
+
+        init(x: CGFloat) {
+            model = Model(x: x)
+            window = render(Card(model: model))
+        }
+
+        func move(to x: CGFloat, sampleTime: TimeInterval = 0.12) {
+            let spring = NotchMotion.pageRelease(from: self.x, to: x, velocity: 0, reduceMotion: false)
+            withAnimation(Animation(SpringFrame(spring: spring, sampleTime: sampleTime))) {
+                model.followsDrag = false
+                model.x = x
+            }
+        }
+
+        func waitUntil(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+            try await wait(in: window, until: condition, sourceLocation: sourceLocation)
+        }
     }
 }
