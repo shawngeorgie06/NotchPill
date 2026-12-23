@@ -18,6 +18,8 @@ struct ExpandedView: View {
     var reduceMotionOverride: Bool?
     @State private var swipe = DeckSwipe()
     @State private var showingDeckPicker = false
+    /// Resets however a gesture ends, including when `onEnded` never comes.
+    @GestureState private var isSwiping = false
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
 
@@ -45,6 +47,11 @@ struct ExpandedView: View {
             swipe.selectionChanged(to: kind)
             // A field on the card being left cannot keep the keyboard.
             actions.endCardCapture()
+        }
+        .onChange(of: isSwiping) { _, swiping in
+            guard !swiping else { return }
+            cancelDrag(velocity: 0)
+            _ = swipe.takeInterruption()
         }
         .onChange(of: showingDeckPicker) { _, showing in
             if showing { actions.endCardCapture() }
@@ -162,8 +169,9 @@ struct ExpandedView: View {
 
     private func pageSwipeGesture(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 18)
+            .updating($isSwiping) { _, swiping, _ in swiping = true }
             .onChanged { value in
-                guard !showingDeckPicker, !reduceMotion, activities.count > 1,
+                guard !showingDeckPicker, activities.count > 1,
                       abs(value.translation.width) > abs(value.translation.height) * 1.1 else { return }
                 followDrag(value.translation.width, width: width)
             }
@@ -186,6 +194,7 @@ struct ExpandedView: View {
                     return
                 }
                 if reduceMotion {
+                    swipe.cancel()
                     state.selectExpandedDeckPage(target, kinds: activityKinds)
                     return
                 }
@@ -213,14 +222,16 @@ struct ExpandedView: View {
     }
 
     /// A drag that starts while the last page is still settling continues from
-    /// that page, which is already selected.
+    /// that page, which is already selected. Under Reduce Motion the cards stay
+    /// put, but which one is being pulled in is still followed.
     private func followDrag(_ distance: CGFloat, width: CGFloat) {
         // A small resistant movement at either end acknowledges the gesture
         // without suggesting that another page exists.
         let hasNeighbor = activities.indices.contains(clampedPage + (distance < 0 ? 1 : -1))
-        swipe.drag(to: hasNeighbor
-                       ? min(width * 0.95, max(-width * 0.95, distance))
-                       : min(18, max(-18, distance * 0.15)),
+        let offset = hasNeighbor
+            ? min(width * 0.95, max(-width * 0.95, distance))
+            : min(18, max(-18, distance * 0.15))
+        swipe.drag(to: reduceMotion ? 0 : offset, side: distance < 0 ? 1 : -1,
                    kinds: activityKinds, selected: clampedPage)
     }
 
@@ -350,23 +361,27 @@ struct DeckSwipe: Equatable {
     private(set) var isDragging = false
     /// The dragged card and the one it uncovers, if there is one.
     private var dragPair: [String] = []
-    /// Something other than the pointer ended the drag in progress.
+    /// Which side of the dragged card that is: 1 for the next page, -1 for the last.
+    private var dragSide = 1
+    /// Something other than the pointer ended the drag in progress. The rest
+    /// of that gesture does nothing: pulling on would grab a different card.
     private var isInterrupted = false
 
     var isSettling: Bool { leavingKind != nil }
 
     /// Follows the pointer, taking over from any slide still in flight.
-    mutating func drag(to offset: CGFloat, kinds: [String], selected: Int) {
-        reset()
+    mutating func drag(to offset: CGFloat, side: Int, kinds: [String], selected: Int) {
+        guard !isInterrupted else { return }
+        clear()
         self.offset = offset
         isDragging = true
-        isInterrupted = false
-        dragPair = Self.pair(kinds: kinds, selected: selected, offset: offset)
+        dragSide = side
+        dragPair = Self.pair(kinds: kinds, selected: selected, side: side)
     }
 
     /// Ends a drag that did not turn the page.
     mutating func cancel() {
-        reset()
+        clear()
         isInterrupted = false
     }
 
@@ -377,8 +392,8 @@ struct DeckSwipe: Equatable {
         return isInterrupted
     }
 
-    private static func pair(kinds: [String], selected: Int, offset: CGFloat) -> [String] {
-        [selected, selected + (offset > 0 ? -1 : 1)].filter(kinds.indices.contains).map { kinds[$0] }
+    private static func pair(kinds: [String], selected: Int, side: Int) -> [String] {
+        [selected, selected + side].filter(kinds.indices.contains).map { kinds[$0] }
     }
 
     /// Begins the slide to a page that is being selected now. Returns the
@@ -411,7 +426,7 @@ struct DeckSwipe: Equatable {
         if let leavingKind, let targetKind,
            kinds.contains(leavingKind), kinds.contains(targetKind) { return }
         if isDragging, let dragged = dragPair.first, let index = kinds.firstIndex(of: dragged),
-           Self.pair(kinds: kinds, selected: index, offset: offset) == dragPair { return }
+           Self.pair(kinds: kinds, selected: index, side: dragSide) == dragPair { return }
         reset()
     }
 
@@ -431,8 +446,12 @@ struct DeckSwipe: Equatable {
     }
 
     mutating func reset() {
-        generation += 1
         if isDragging { isInterrupted = true }
+        clear()
+    }
+
+    private mutating func clear() {
+        generation += 1
         isDragging = false
         dragPair = []
         offset = 0

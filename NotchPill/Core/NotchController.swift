@@ -261,7 +261,7 @@ final class NotchController {
 
         // Pause auto-dismiss and take key focus while the reply composer is open.
         state.$replyCompose
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] compose in
                 guard let self else { return }
                 // Suspend hot-zone key shortcuts so space/arrows type into the
@@ -283,16 +283,18 @@ final class NotchController {
 
         // Something drawn over the deck takes a card's field with it while the
         // pill stays open. Left capturing, the hidden shell keeps the keys, and
-        // a digit meant for it can answer the agent's question instead.
+        // a digit meant for it can answer the agent's question instead. The
+        // same goes for a panel still key from an earlier click on the deck.
+        // On the main queue, not the run loop: that would wait out a drag.
         Publishers.CombineLatest3(state.$devReadyAlerts, state.$replyCompose, state.$updateProgress)
             .map { alerts, compose, update in !alerts.isEmpty || compose != nil || update != nil }
             .removeDuplicates()
             .filter { $0 }
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard let self, self.state.deckIsCovered, self.keyboardCaptureObserver != nil else { return }
+                guard let self, self.state.deckIsCovered else { return }
                 self.endCardCapture()
-                self.returnKeyboardIfIdle(evenIfExpanded: true)
+                self.returnKeyboardIfIdle()
             }
             .store(in: &cancellables)
 
@@ -300,7 +302,7 @@ final class NotchController {
         state.$isExpanded
             .removeDuplicates()
             .filter { !$0 }
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 if !self.state.isExpanded { self.endCardCapture() }
@@ -862,17 +864,18 @@ final class NotchController {
         if takeKey { window?.makeKey() }
     }
 
-    /// Gives the keyboard back once the pill has closed.
+    /// Gives the keyboard back once nothing in the pill is using it. Called
+    /// when something that was ends: the pill, a composer, a capture, a hold.
     ///
     /// A click makes the panel key, and a nonactivating panel stays key until
     /// something else is clicked: the app behind it still looks frontmost while
     /// everything typed goes to a closed notch, where Space toggles playback.
     ///
-    /// `evenIfExpanded` is for a capture that ended because its card was
-    /// covered: the pill is still open, but nothing in it was asked to type.
-    private func returnKeyboardIfIdle(evenIfExpanded: Bool = false) {
-        guard let window, window.isKeyWindow,
-              evenIfExpanded || !state.isExpanded, state.replyCompose == nil,
+    /// An open pill gives it back too. After Esc in the composer the pointer
+    /// is often still on the pill, and a panel left key there would take the
+    /// next digit typed as an answer to the waiting question.
+    private func returnKeyboardIfIdle() {
+        guard let window, window.isKeyWindow, state.replyCompose == nil,
               !interactionHold, keyboardCaptureObserver == nil else { return }
         // With NotchPill itself in front (Settings is open), the keyboard
         // belongs to that window rather than to another app.
@@ -1169,6 +1172,11 @@ final class NotchController {
     /// Losing key focus ends the capture: without that, clicking away leaves
     /// the interaction hold set and the pill propped open with nothing in it.
     func setKeyboardCapture(_ on: Bool) {
+        // A click can land on a card in the same moment something covers it.
+        if on, state.deckIsCovered {
+            endCardFields()
+            return
+        }
         // The reply composer suspends these too. Honour whichever still wants
         // them suspended rather than clobbering the other's state.
         hotZoneKeys.suspended = on || state.replyCompose != nil
@@ -1196,9 +1204,13 @@ final class NotchController {
     /// another page, the overview, the pill closing, a click elsewhere.
     private func endCardCapture() {
         guard keyboardCaptureObserver != nil else { return }
+        endCardFields()
+        setKeyboardCapture(false)
+    }
+
+    private func endCardFields() {
         ClipboardStore.shared.endSearch()
         TerminalStore.shared.setFocused(false)
-        setKeyboardCapture(false)
     }
 
     private var keyboardCaptureObserver: NSObjectProtocol?
@@ -1236,8 +1248,8 @@ final class NotchController {
             pillEngaged = true
         } else {
             pointerExitedHot()
-            // The pill may have closed while it was held. Next turn, so a
-            // menu's action can take a hold of its own first.
+            // Whatever ended during the hold left the keyboard here. Next
+            // turn, so a menu's action can take a hold of its own first.
             DispatchQueue.main.async { [weak self] in self?.returnKeyboardIfIdle() }
         }
     }
@@ -1947,7 +1959,8 @@ final class NotchController {
     }
 
     private func handleWaitingQuestionKey(_ event: NSEvent) -> Bool {
-        guard state.replyCompose == nil else { return false }
+        // While a card is still capturing, the key was typed for that card.
+        guard state.replyCompose == nil, keyboardCaptureObserver == nil else { return false }
         // Cmd/Ctrl shortcuts belong to the frontmost app; Option is used by
         // the dictation hotkey. Don't steal those for 1/2/3/o.
         if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
