@@ -43,8 +43,7 @@ struct ExpandedView: View {
             state.reconcileExpandedDeck(kinds: kinds)
             if kinds.isEmpty, showingDeckPicker { closeDeckPicker() }
         }
-        .onChange(of: selectedKind) { _, kind in
-            swipe.selectionChanged(to: kind)
+        .onChange(of: selectedKind) {
             // A field on the card being left cannot keep the keyboard.
             actions.endCardCapture()
         }
@@ -95,6 +94,13 @@ struct ExpandedView: View {
             .frame(width: geo.size.width, height: geo.size.height)
             .contentShape(Rectangle())
             .gesture(pageSwipeGesture(width: geo.size.width))
+            .onChange(of: selectedKind) { _, kind in
+                if let turn = swipe.turnBack(to: kind) {
+                    slide(turn, width: geo.size.width, velocity: 0)
+                } else {
+                    swipe.selectionChanged(to: kind)
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -217,21 +223,27 @@ struct ExpandedView: View {
                 // The page is chosen on release and the slide only catches up
                 // to it, so a key or another swipe during the slide acts on
                 // the page the user has already turned to.
-                let destination = CGFloat(-direction) * width
-                let release = NotchMotion.pageRelease(from: swipe.offset, to: destination,
-                                                      velocity: value.velocity.width, reduceMotion: false)
                 let generation = swipe.settle(from: activities[clampedPage].kind,
                                               to: activities[target].kind,
                                               direction: direction)
                 state.selectExpandedDeckPage(target, kinds: activityKinds)
-                withAnimation(release, completionCriteria: .logicallyComplete) {
-                    swipe.offset = destination
-                } completion: {
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { swipe.finish(generation) }
-                }
+                slide(generation, width: width, velocity: value.velocity.width)
             }
+    }
+
+    /// Runs the settling pair to whichever of its cards is selected. A spring
+    /// already in flight is retargeted from where the cards are.
+    private func slide(_ generation: Int, width: CGFloat, velocity: CGFloat) {
+        let destination = swipe.destination(width: width)
+        let release = NotchMotion.pageRelease(from: swipe.offset, to: destination,
+                                              velocity: velocity, reduceMotion: reduceMotion)
+        withAnimation(release, completionCriteria: .logicallyComplete) {
+            swipe.offset = destination
+        } completion: {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { swipe.finish(generation) }
+        }
     }
 
     /// A drag that starts while the last page is still settling continues from
@@ -367,6 +379,8 @@ struct DeckSwipe: Equatable {
     /// around it until the slide lands, although its successor is selected.
     private(set) var leavingKind: String?
     private var targetKind: String?
+    /// The slide was turned around and is heading back to the page it left.
+    private var isReturning = false
     /// Which side the target comes from: 1 for the next page, -1 for the last.
     private var direction = 1
     private var generation = 0
@@ -417,7 +431,23 @@ struct DeckSwipe: Equatable {
         self.direction = direction
         leavingKind = leaving
         targetKind = target
+        isReturning = false
         return generation
+    }
+
+    /// Selecting the slide's other card turns it around where it is, instead
+    /// of dropping it and jumping that card to the centre. Returns the new
+    /// token for `finish`, or nil if there is no slide to turn.
+    mutating func turnBack(to kind: String?) -> Int? {
+        guard isSettling, kind == (isReturning ? targetKind : leavingKind) else { return nil }
+        generation += 1
+        isReturning.toggle()
+        return generation
+    }
+
+    /// The offset that puts the card this slide is heading for at the centre.
+    func destination(width: CGFloat) -> CGFloat {
+        isSettling && !isReturning ? CGFloat(-direction) * width : 0
     }
 
     /// Ends the slide, unless something has taken over since it began.
@@ -428,7 +458,7 @@ struct DeckSwipe: Equatable {
 
     /// Selecting any page but the one being slid to abandons the slide.
     mutating func selectionChanged(to kind: String?) {
-        guard kind != targetKind || !isSettling else { return }
+        guard !isSettling || kind != (isReturning ? leavingKind : targetKind) else { return }
         reset()
     }
 
@@ -470,5 +500,6 @@ struct DeckSwipe: Equatable {
         offset = 0
         leavingKind = nil
         targetKind = nil
+        isReturning = false
     }
 }

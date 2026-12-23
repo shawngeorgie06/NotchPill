@@ -2097,6 +2097,25 @@ struct NotchStateReplyTests {
         #expect(s.replyCompose?.errorText == nil)
     }
 
+    @Test("the agent's message arriving late is not a reason to take the keyboard")
+    func lateContext() throws {
+        let s = NotchState()
+        let target = alert()
+        s.enqueueWaiting(target)
+        s.beginReply(to: target)
+        let opened = try #require(s.replyCompose)
+        #expect(!opened.onlyAddsContext(to: nil))
+        s.setAgentMessage("Shall I cut the release?", forAlert: target.id)
+        let enriched = try #require(s.replyCompose)
+        #expect(enriched.targetAlert.agentMessage != nil)
+        #expect(enriched.onlyAddsContext(to: opened))
+        s.setReplyError("boom")
+        let failed = try #require(s.replyCompose)
+        #expect(!failed.onlyAddsContext(to: enriched))
+        // The same failure on a retry has to bring the field back again.
+        #expect(!failed.onlyAddsContext(to: failed))
+    }
+
     @Test("cancelReply clears the composer")
     func cancels() {
         let s = NotchState()

@@ -261,15 +261,16 @@ final class NotchController {
 
         // Pause auto-dismiss and take key focus while the reply composer is open.
         state.$replyCompose
+            .scan((nil, nil)) { (pair: (ReplyComposeState?, ReplyComposeState?), next) in (pair.1, next) }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] compose in
+            .sink { [weak self] previous, compose in
                 guard let self else { return }
                 // Suspend hot-zone key shortcuts so space/arrows type into the
                 // composer instead of toggling media / skipping tracks.
                 self.hotZoneKeys.suspended = compose != nil
-                if compose != nil {
+                if let compose {
                     self.devReadyDismissItem?.cancel()      // hold the peek open
-                    if self.geometry != nil { self.window?.makeKeyAndOrderFront(nil) }
+                    if self.geometry != nil, !compose.onlyAddsContext(to: previous) { self.window?.makeKeyAndOrderFront(nil) }
                 } else {
                     // Only finished peeks fade; a waiting-only peek must not have
                     // a dismiss timer re-armed behind it.
@@ -2001,7 +2002,8 @@ final class NotchController {
               let parsed = alert.parsedQuestion else { return false }
 
         if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {
-            if let matched = parsed.options.first(where: { $0.keycap.lowercased() == chars }) {
+            if let matched = alert.typedOption(for: chars,
+                                               replyEnabled: AppSettings.shared.agentReplyEnabled) {
                 if matched.opensPlanRevision {
                     state.beginPlanRevision(for: alert)
                 } else {

@@ -638,4 +638,12 @@ struct ReplyComposeState: Equatable {
             ? "Tell Claude what to change before it starts."
             : targetAlert.replyContextText
     }
+
+    /// Whether this only fills in the agent's message shown above the field.
+    /// The user did nothing, so it is no reason to take the keyboard.
+    func onlyAddsContext(to previous: ReplyComposeState?) -> Bool {
+        guard var previous, previous != self else { return false }
+        previous.targetAlert.agentMessage = targetAlert.agentMessage
+        return previous == self
+    }
 }

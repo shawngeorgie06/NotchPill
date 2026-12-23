@@ -2393,6 +2393,14 @@ struct PermissionAnswerabilityTests {
             .canAnswerFromNotch(replyEnabled: false) == false)
     }
 
+    @Test("A typed digit answers only while the buttons it stands for are shown")
+    func typedDigitFollowsButtons() {
+        let a = alert(delivery: "decision", requestId: "r1")
+        #expect(a.typedOption(for: "1", replyEnabled: true)?.label == "Allow")
+        #expect(a.typedOption(for: "9", replyEnabled: true) == nil)
+        #expect(a.typedOption(for: "1", replyEnabled: false) == nil)
+    }
+
     @Test("A stale request is not answerable — the hook gave up long ago")
     func staleness() {
         var a = alert(delivery: "decision", requestId: "r1")

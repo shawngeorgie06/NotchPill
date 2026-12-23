@@ -58,6 +58,43 @@ struct DeckSwipeTests {
         #expect(swipe.offset == 40)
     }
 
+    @Test("going back during the slide turns it around, however often")
+    func turnsAround() {
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, side: 1, kinds: Self.deck, selected: 0)
+        let first = swipe.settle(from: "media", to: "clock", direction: 1)
+        #expect(swipe.destination(width: 400) == -400)
+        #expect(swipe.turnBack(to: "clock") == nil)
+        #expect(swipe.turnBack(to: "battery") == nil)
+
+        let back = swipe.turnBack(to: "media")
+        #expect(back != nil)
+        // Both cards stay where they are; only the destination changed.
+        #expect(layout(swipe, Self.deck, selected: "media") == ["media": -120, "clock": 280])
+        #expect(swipe.destination(width: 400) == 0)
+        swipe.finish(first)
+        #expect(swipe.isSettling)
+
+        let again = swipe.turnBack(to: "clock")
+        #expect(swipe.destination(width: 400) == -400)
+        if let back { swipe.finish(back) }
+        #expect(swipe.isSettling)
+        if let again { swipe.finish(again) }
+        #expect(layout(swipe, Self.deck, selected: "clock") == ["clock": 0])
+    }
+
+    @Test("a third card picked after turning around drops the slide")
+    func otherSelectionAfterTurn() {
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, side: 1, kinds: Self.deck, selected: 0)
+        _ = swipe.settle(from: "media", to: "clock", direction: 1)
+        _ = swipe.turnBack(to: "media")
+        swipe.selectionChanged(to: "media")
+        #expect(swipe.isSettling)
+        swipe.selectionChanged(to: "battery")
+        #expect(layout(swipe, Self.deck, selected: "battery") == ["battery": 0])
+    }
+
     @Test("a second swipe takes over from the first")
     func secondSwipeTakesOver() {
         var swipe = DeckSwipe()
