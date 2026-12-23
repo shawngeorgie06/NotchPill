@@ -281,6 +281,21 @@ final class NotchController {
             }
             .store(in: &cancellables)
 
+        // Something drawn over the deck takes a card's field with it while the
+        // pill stays open. Left capturing, the hidden shell keeps the keys, and
+        // a digit meant for it can answer the agent's question instead.
+        Publishers.CombineLatest3(state.$devReadyAlerts, state.$replyCompose, state.$updateProgress)
+            .map { alerts, compose, update in !alerts.isEmpty || compose != nil || update != nil }
+            .removeDuplicates()
+            .filter { $0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.state.deckIsCovered, self.keyboardCaptureObserver != nil else { return }
+                self.endCardCapture()
+                self.returnKeyboardIfIdle(evenIfExpanded: true)
+            }
+            .store(in: &cancellables)
+
         // Every way of closing the pill ends here, so none can forget.
         state.$isExpanded
             .removeDuplicates()
@@ -852,9 +867,12 @@ final class NotchController {
     /// A click makes the panel key, and a nonactivating panel stays key until
     /// something else is clicked: the app behind it still looks frontmost while
     /// everything typed goes to a closed notch, where Space toggles playback.
-    private func returnKeyboardIfIdle() {
+    ///
+    /// `evenIfExpanded` is for a capture that ended because its card was
+    /// covered: the pill is still open, but nothing in it was asked to type.
+    private func returnKeyboardIfIdle(evenIfExpanded: Bool = false) {
         guard let window, window.isKeyWindow,
-              !state.isExpanded, state.replyCompose == nil,
+              evenIfExpanded || !state.isExpanded, state.replyCompose == nil,
               !interactionHold, keyboardCaptureObserver == nil else { return }
         // With NotchPill itself in front (Settings is open), the keyboard
         // belongs to that window rather than to another app.

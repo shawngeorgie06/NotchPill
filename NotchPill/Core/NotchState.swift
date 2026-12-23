@@ -147,6 +147,13 @@ final class NotchState: ObservableObject {
 
     // MARK: - Hover
 
+    /// Whether a notification, the reply composer or an update is drawn where
+    /// the deck would be. The pill can stay expanded underneath, so the cards
+    /// themselves never hear that they have gone.
+    var deckIsCovered: Bool {
+        updateProgress != nil || replyCompose != nil || !devReadyAlerts.isEmpty
+    }
+
     func setExpanded(_ expanded: Bool) {
         if expanded {
             collapseWorkItem?.cancel()

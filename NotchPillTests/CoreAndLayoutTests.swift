@@ -2826,6 +2826,22 @@ struct NotchHoverSequencingTests {
         #expect(!state.isCollapsing)
     }
 
+    @Test("anything drawn over the deck counts as covering it, open or not")
+    func deckCoverage() {
+        let state = NotchState()
+        #expect(!state.deckIsCovered)
+        state.setExpanded(true)
+        #expect(!state.deckIsCovered)
+        let alert = DevReadyAlert(title: "Agent finished")
+        state.beginReply(to: alert)
+        #expect(state.deckIsCovered)
+        state.cancelReply()
+        #expect(!state.deckIsCovered)
+        state.enqueueDevReady([alert])
+        #expect(state.isExpanded)
+        #expect(state.deckIsCovered)
+    }
+
     @Test("re-hovering mid-collapse cancels the pending finalisation")
     func reHoverCancelsCollapse() async throws {
         let state = NotchState()

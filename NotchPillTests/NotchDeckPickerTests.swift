@@ -35,7 +35,7 @@ struct DeckSwipeTests {
     @Test("a released swipe is drawn from the page it leaves until it lands")
     func settlesThenLands() {
         var swipe = DeckSwipe()
-        swipe.drag(to: -120)
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
         let token = swipe.settle(from: "media", to: "clock", direction: 1)
         swipe.selectionChanged(to: "clock") // the selection made by this release
         #expect(swipe.leavingKind == "media")
@@ -48,12 +48,12 @@ struct DeckSwipeTests {
     @Test("an arrow key during the slide drops it, and the late landing is ignored")
     func otherSelectionWins() {
         var swipe = DeckSwipe()
-        swipe.drag(to: -120)
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
         let token = swipe.settle(from: "media", to: "clock", direction: 1)
         swipe.selectionChanged(to: "battery")
         #expect(swipe.offset == 0)
         #expect(!swipe.isSettling)
-        swipe.drag(to: 40)
+        swipe.drag(to: 40, kinds: Self.deck, selected: 1)
         swipe.finish(token)
         #expect(swipe.offset == 40)
     }
@@ -61,9 +61,9 @@ struct DeckSwipeTests {
     @Test("a second swipe takes over from the first")
     func secondSwipeTakesOver() {
         var swipe = DeckSwipe()
-        swipe.drag(to: -120)
+        swipe.drag(to: -120, kinds: Self.deck, selected: 1)
         let first = swipe.settle(from: "media", to: "clock", direction: 1)
-        swipe.drag(to: -30)
+        swipe.drag(to: -30, kinds: Self.deck, selected: 1)
         #expect(swipe.leavingKind == nil)
         let second = swipe.settle(from: "clock", to: "battery", direction: 1)
         swipe.finish(first)
@@ -75,10 +75,14 @@ struct DeckSwipeTests {
     @Test("a page change mid-drag drops the drag")
     func selectionDuringDrag() {
         var swipe = DeckSwipe()
-        swipe.drag(to: 60)
+        swipe.drag(to: 60, kinds: Self.deck, selected: 1)
         swipe.selectionChanged(to: "clock")
         #expect(swipe.offset == 0)
     }
+
+    private static let deck = ["media", "clock", "battery"]
+
+    private func interrupted(_ swipe: inout DeckSwipe) -> Bool { swipe.takeInterruption() }
 
     private func layout(_ swipe: DeckSwipe, _ kinds: [String], selected: String) -> [String: CGFloat] {
         let index = kinds.firstIndex(of: selected)!
@@ -89,7 +93,7 @@ struct DeckSwipeTests {
     @Test("a card arriving mid-slide does not replace the one sliding in")
     func insertionDuringSlide() {
         var swipe = DeckSwipe()
-        swipe.drag(to: -120)
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
         let token = swipe.settle(from: "media", to: "clock", direction: 1)
         swipe.offset = -400
         let kinds = ["media", "ci", "clock"]
@@ -103,7 +107,7 @@ struct DeckSwipeTests {
     @Test("a slide ends if either of its cards goes away")
     func removalDuringSlide() {
         var swipe = DeckSwipe()
-        swipe.drag(to: 120)
+        swipe.drag(to: 120, kinds: ["media", "clock", "battery"], selected: 1)
         _ = swipe.settle(from: "clock", to: "media", direction: -1)
         swipe.kindsChanged(to: ["clock", "battery"])
         #expect(!swipe.isSettling)
@@ -114,9 +118,9 @@ struct DeckSwipeTests {
     func dragNeighbours() {
         let kinds = ["media", "clock", "battery"]
         var swipe = DeckSwipe()
-        swipe.drag(to: -50)
+        swipe.drag(to: -50, kinds: kinds, selected: 1)
         #expect(layout(swipe, kinds, selected: "clock") == ["clock": -50, "battery": 350])
-        swipe.drag(to: 50)
+        swipe.drag(to: 50, kinds: kinds, selected: 1)
         #expect(layout(swipe, kinds, selected: "clock") == ["clock": 50, "media": -350])
         #expect(layout(swipe, kinds, selected: "media") == ["media": 50])
     }
@@ -125,15 +129,60 @@ struct DeckSwipeTests {
     func dragOwnership() {
         var swipe = DeckSwipe()
         #expect(!swipe.isDragging)
-        swipe.drag(to: -120)
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
         #expect(swipe.isDragging)
         // A vertical or short second drag never calls `drag(to:)`, so at its
         // end the slide is still not its to cancel.
         _ = swipe.settle(from: "media", to: "clock", direction: 1)
         #expect(!swipe.isDragging)
-        swipe.drag(to: -10)
+        swipe.drag(to: -10, kinds: ["media", "clock"], selected: 0)
         #expect(swipe.isDragging)
         swipe.reset()
         #expect(!swipe.isDragging)
+    }
+
+    @Test("a card arriving beside a held drag cancels it, and letting go turns nothing")
+    func insertionDuringDrag() {
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
+        swipe.kindsChanged(to: ["media", "ci", "clock"])
+        #expect(!swipe.isDragging)
+        #expect(swipe.offset == 0)
+        #expect(interrupted(&swipe) == true)
+        // Only that release is ignored.
+        #expect(interrupted(&swipe) == false)
+    }
+
+    @Test("pulling on after the interruption drags the card now showing")
+    func dragResumesAfterInterruption() {
+        var swipe = DeckSwipe()
+        let kinds = ["media", "ci", "clock"]
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
+        swipe.kindsChanged(to: kinds)
+        swipe.drag(to: -130, kinds: kinds, selected: 0)
+        #expect(interrupted(&swipe) == false)
+        #expect(layout(swipe, kinds, selected: "media") == ["media": -130, "ci": 270])
+    }
+
+    @Test("a change elsewhere in the deck leaves a held drag alone")
+    func distantChangeDuringDrag() {
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, kinds: ["media", "clock"], selected: 0)
+        swipe.kindsChanged(to: ["ci", "media", "clock", "battery"])
+        #expect(swipe.isDragging)
+        #expect(swipe.offset == -120)
+        #expect(interrupted(&swipe) == false)
+    }
+
+    @Test("turning the page by key during a drag is not repeated on release")
+    func releaseAfterSelection() {
+        var swipe = DeckSwipe()
+        swipe.drag(to: -120, kinds: ["media", "clock", "battery"], selected: 0)
+        swipe.selectionChanged(to: "clock")
+        #expect(interrupted(&swipe) == true)
+        // A drag the user simply let go of leaves nothing behind.
+        swipe.drag(to: -20, kinds: ["media", "clock", "battery"], selected: 1)
+        swipe.cancel()
+        #expect(interrupted(&swipe) == false)
     }
 }

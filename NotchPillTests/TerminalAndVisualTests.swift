@@ -921,14 +921,21 @@ struct NotchSurfaceMotionTests {
         @ObservedObject var model: HoverModel
         let geometry: ProbeLog
         let reduceMotion: Bool
+        private var layers: (expanded: Bool, collapsed: Bool) {
+            NotchRootView.layers(isExpanded: model.isExpanded, isCollapsing: model.isCollapsing,
+                                 hasOverlay: false, reduceMotion: reduceMotion)
+        }
         var body: some View {
             Color.black
                 .overlay {
-                    if model.isExpanded || model.isCollapsing {
+                    if layers.expanded {
                         Color(red: 0, green: 1, blue: 0)
                             .modifier(SurfaceReveal(progress: model.progress, reduceMotion: reduceMotion))
                             .transition(.identity)
-                    } else {
+                    }
+                }
+                .overlay {
+                    if layers.collapsed {
                         ZStack(alignment: .top) {
                             Color(red: 1, green: 0, blue: 0)
                                 .transition(NotchRootView.chipTransition(reduceMotion: reduceMotion))
@@ -948,9 +955,67 @@ struct NotchSurfaceMotionTests {
     }
 
     @MainActor
-    @Test("collapse completion restores only chips with the configured return curve",
-          arguments: [false, true])
-    func chipsFadeAfterFinalisation(reduceMotion: Bool) async throws {
+    @Test("under reduce motion the chips are back before the closing card is released")
+    func reducedChipsReturnDuringCollapse() async throws {
+        let model = HoverModel()
+        model.isExpanded = false
+        model.progress = 0
+        let host = NSHostingView(rootView: ChipReturnHarness(model: model, geometry: ProbeLog(),
+                                                            reduceMotion: true))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 40, height: 40),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close() }
+        func pixel() throws -> NSColor {
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let color = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)
+            return try #require(color?.usingColorSpace(.sRGB))
+        }
+        let settled = Duration.milliseconds(400)
+        try await Task.sleep(for: settled)
+        let chips = try pixel()
+        #expect(chips.redComponent > 0.5)
+        model.isExpanded = true
+        model.progress = 1
+        try await Task.sleep(for: settled)
+        // Green, not red: captures are colour managed, so an opaque green card
+        // still reads as partly red. Chips left on top would hide the green.
+        #expect(try pixel().greenComponent > chips.greenComponent + 0.5)
+        // Finalisation is withheld: the chips must not depend on it.
+        model.isExpanded = false
+        model.isCollapsing = true
+        model.progress = 0
+        try await Task.sleep(for: settled)
+        #expect(abs(try pixel().redComponent - chips.redComponent) < 0.01)
+        model.isCollapsing = false
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(abs(try pixel().redComponent - chips.redComponent) < 0.01, "finalising restarted the chips")
+    }
+
+    @Test("only a fading card shares the notch with the chips")
+    func layersDuringCollapse() {
+        func layers(_ open: Bool, _ closing: Bool, _ overlay: Bool, _ reduced: Bool) -> [Bool] {
+            let result = NotchRootView.layers(isExpanded: open, isCollapsing: closing,
+                                              hasOverlay: overlay, reduceMotion: reduced)
+            return [result.expanded, result.collapsed]
+        }
+        for reduced in [false, true] {
+            #expect(layers(false, false, false, reduced) == [false, true])
+            #expect(layers(true, false, false, reduced) == [true, false])
+            #expect(layers(false, false, true, reduced) == [true, false])
+            #expect(layers(false, true, true, reduced) == [true, false])
+        }
+        #expect(layers(false, true, false, false) == [true, false])
+        #expect(layers(false, true, false, true) == [true, true])
+    }
+
+    @MainActor
+    @Test("collapse completion restores only chips with the configured return curve")
+    func chipsFadeAfterFinalisation() async throws {
+        let reduceMotion = false
         let model = HoverModel()
         model.isExpanded = false
         model.progress = 0

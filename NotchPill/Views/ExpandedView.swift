@@ -168,6 +168,9 @@ struct ExpandedView: View {
                 followDrag(value.translation.width, width: width)
             }
             .onEnded { value in
+                // The deck changed under this drag and was put back. Whatever
+                // is beside the card now is not what the pointer was pulling.
+                if swipe.takeInterruption() { return }
                 guard !showingDeckPicker, activities.count > 1,
                       abs(value.translation.width) > abs(value.translation.height) * 1.1 else {
                     cancelDrag(velocity: value.velocity.width)
@@ -216,8 +219,9 @@ struct ExpandedView: View {
         // without suggesting that another page exists.
         let hasNeighbor = activities.indices.contains(clampedPage + (distance < 0 ? 1 : -1))
         swipe.drag(to: hasNeighbor
-            ? min(width * 0.95, max(-width * 0.95, distance))
-            : min(18, max(-18, distance * 0.15)))
+                       ? min(width * 0.95, max(-width * 0.95, distance))
+                       : min(18, max(-18, distance * 0.15)),
+                   kinds: activityKinds, selected: clampedPage)
     }
 
     /// Returns a drag that did not turn the page. A gesture that never moved
@@ -227,7 +231,7 @@ struct ExpandedView: View {
         guard swipe.isDragging else { return }
         withAnimation(NotchMotion.pageRelease(from: swipe.offset, to: 0,
                                              velocity: velocity, reduceMotion: reduceMotion)) {
-            swipe.reset()
+            swipe.cancel()
         }
     }
 
@@ -344,14 +348,37 @@ struct DeckSwipe: Equatable {
     private var generation = 0
     /// Whether the gesture in progress has moved the deck, and so may put it back.
     private(set) var isDragging = false
+    /// The dragged card and the one it uncovers, if there is one.
+    private var dragPair: [String] = []
+    /// Something other than the pointer ended the drag in progress.
+    private var isInterrupted = false
 
     var isSettling: Bool { leavingKind != nil }
 
     /// Follows the pointer, taking over from any slide still in flight.
-    mutating func drag(to offset: CGFloat) {
+    mutating func drag(to offset: CGFloat, kinds: [String], selected: Int) {
         reset()
         self.offset = offset
         isDragging = true
+        isInterrupted = false
+        dragPair = Self.pair(kinds: kinds, selected: selected, offset: offset)
+    }
+
+    /// Ends a drag that did not turn the page.
+    mutating func cancel() {
+        reset()
+        isInterrupted = false
+    }
+
+    /// Whether the drag now being released was already ended by a change to
+    /// the deck. Asking clears it, so the next gesture starts clean.
+    mutating func takeInterruption() -> Bool {
+        defer { isInterrupted = false }
+        return isInterrupted
+    }
+
+    private static func pair(kinds: [String], selected: Int, offset: CGFloat) -> [String] {
+        [selected, selected + (offset > 0 ? -1 : 1)].filter(kinds.indices.contains).map { kinds[$0] }
     }
 
     /// Begins the slide to a page that is being selected now. Returns the
@@ -378,10 +405,13 @@ struct DeckSwipe: Equatable {
     }
 
     /// Live data added or removed a card. A slide carries on while both its
-    /// pages exist; a drag's neighbour may have changed, so that starts over.
+    /// pages exist, and a drag while the card it uncovers is still the
+    /// neighbour. Otherwise the deck goes back to rest.
     mutating func kindsChanged(to kinds: [String]) {
         if let leavingKind, let targetKind,
            kinds.contains(leavingKind), kinds.contains(targetKind) { return }
+        if isDragging, let dragged = dragPair.first, let index = kinds.firstIndex(of: dragged),
+           Self.pair(kinds: kinds, selected: index, offset: offset) == dragPair { return }
         reset()
     }
 
@@ -402,7 +432,9 @@ struct DeckSwipe: Equatable {
 
     mutating func reset() {
         generation += 1
+        if isDragging { isInterrupted = true }
         isDragging = false
+        dragPair = []
         offset = 0
         leavingKind = nil
         targetKind = nil
