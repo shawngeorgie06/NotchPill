@@ -159,7 +159,7 @@ struct NotchRootView: View {
         if reduceMotion { return .linear(duration: 0.01) }
         return opening
             ? NotchMotion.chipsYield(reduceMotion: false)
-            : .easeIn(duration: NotchState.hoverAnimationDuration * 0.4)
+            : NotchMotion.chipsReturn(reduceMotion: false)
     }
 
     /// Collapse finalisation happens after the hover transaction has ended.
@@ -211,9 +211,14 @@ struct NotchRootView: View {
                 expandedContent
                     .modifier(SurfaceReveal(progress: state.expansionProgress,
                                             reduceMotion: reduceMotion))
-                    .animation(expandAnimation, value: state.expansionProgress)
+                    .animation(reduceMotion ? NotchMotion.reducedReveal() : expandAnimation,
+                               value: state.expansionProgress)
                     .mask(growingSurfaceMask(progress: state.expansionProgress))
                     .transition(.identity)
+                    // The closing tail is only a picture of the card. Nothing
+                    // in it may take a click, a drop or VoiceOver focus.
+                    .allowsHitTesting(state.isExpanded)
+                    .accessibilityHidden(!state.isExpanded)
             } else {
                 ZStack(alignment: .top) {
                     if !collapsedChips.isEmpty || agentStrip != nil {

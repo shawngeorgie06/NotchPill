@@ -13,6 +13,18 @@ final class NotchState: ObservableObject {
     /// spring that drives it so collapse finalisation cannot outlive or cut
     /// short the animation it is waiting for.
     static let hoverAnimationDuration: TimeInterval = NotchMotion.surfaceSettleDuration
+
+    /// How long a collapse keeps the expanded tree. Under Reduce Motion the
+    /// surface closes at once, so waiting out a spring nobody sees would leave
+    /// an empty pill where the chips belong.
+    static func collapseDuration(reduceMotion: Bool) -> TimeInterval {
+        reduceMotion ? 0.05 : hoverAnimationDuration
+    }
+
+    /// Read at each collapse, so a change in System Settings applies at once.
+    var prefersReducedMotion: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
     /// Notifications carry text and actions, so their entrance needs a touch
     /// more time than a hover surface to read as a deliberate motion.
     static let devReadyAnimationDuration: TimeInterval = 0.36
@@ -173,7 +185,8 @@ final class NotchState: ObservableObject {
             self.isCollapsing = false
         }
         collapseWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverAnimationDuration, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.collapseDuration(reduceMotion: prefersReducedMotion()),
+                                      execute: item)
     }
 
     func resolvedExpandedDeckPage(for kinds: [String]) -> Int {

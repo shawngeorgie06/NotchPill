@@ -737,7 +737,16 @@ struct NotchMotionTests {
         #expect(NotchMotion.settle(reduceMotion: true) == floor)
         #expect(NotchMotion.page(reduceMotion: true) == floor)
         #expect(NotchMotion.paint(reduceMotion: true) == floor)
-        #expect(NotchMotion.exit(reduceMotion: true) == floor)
+    }
+
+    @Test("fades that explain a change survive reduce motion")
+    func reduceMotionKeepsFades() {
+        // Only opacity uses these there. On the 10ms floor a card swap or the
+        // returning chips are a cut, and the change itself goes unseen.
+        let floor = Animation.linear(duration: 0.01)
+        #expect(NotchMotion.swap() != floor)
+        #expect(NotchMotion.reducedReveal() != floor)
+        #expect(NotchMotion.chipsReturn(reduceMotion: true) == NotchMotion.reducedReveal())
     }
 
     @Test("tokens are distinct from the floor when motion is allowed")
@@ -747,7 +756,6 @@ struct NotchMotionTests {
         #expect(NotchMotion.settle(reduceMotion: false) != floor)
         #expect(NotchMotion.page(reduceMotion: false) != floor)
         #expect(NotchMotion.paint(reduceMotion: false) != floor)
-        #expect(NotchMotion.exit(reduceMotion: false) != floor)
     }
 
     @Test("the named tokens are distinct from each other")
@@ -758,17 +766,17 @@ struct NotchMotionTests {
         let settle = NotchMotion.settle(reduceMotion: false)
         let page = NotchMotion.page(reduceMotion: false)
         let paint = NotchMotion.paint(reduceMotion: false)
-        let exit = NotchMotion.exit(reduceMotion: false)
+        let swap = NotchMotion.swap()
         #expect(enter != settle)
         #expect(enter != page)
         #expect(enter != paint)
-        #expect(enter != exit)
+        #expect(enter != swap)
         #expect(settle != page)
         #expect(settle != paint)
-        #expect(settle != exit)
+        #expect(settle != swap)
         #expect(page != paint)
-        #expect(page != exit)
-        #expect(paint != exit)
+        #expect(page != swap)
+        #expect(paint != swap)
     }
 }
 
@@ -989,7 +997,7 @@ struct NotchSurfaceMotionTests {
             reds.append(color.redComponent / opaqueChips.redComponent)
         }
         let expectedReturnAnimation = reduceMotion
-            ? Animation.linear(duration: 0.01) : Animation.easeIn(duration: 0.14)
+            ? NotchMotion.reducedReveal() : Animation.easeOut(duration: 0.14)
         #expect(NotchMotion.chipsReturn(reduceMotion: reduceMotion) == expectedReturnAnimation)
         // cacheDisplay captures AppKit's model bitmap, not guaranteed
         // Core Animation presentation frames. Do not infer animation timing

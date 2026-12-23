@@ -16,8 +16,7 @@ struct ExpandedView: View {
     var textScale: CGFloat = 1.0
     /// Optional test/preview control. Nil follows the system accessibility setting.
     var reduceMotionOverride: Bool?
-    @State private var pageDragOffset: CGFloat = 0
-    @State private var swipeGeneration = 0
+    @State private var swipe = DeckSwipe()
     @State private var showingDeckPicker = false
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
@@ -38,14 +37,11 @@ struct ExpandedView: View {
         .animation(NotchMotion.page(reduceMotion: reduceMotion), value: activities.isEmpty)
         .animation(NotchMotion.page(reduceMotion: reduceMotion), value: activities.count > 1)
         .onChange(of: activityKinds) { _, kinds in
-            swipeGeneration += 1
-            pageDragOffset = 0
+            swipe.reset()
             state.reconcileExpandedDeck(kinds: kinds)
             if kinds.isEmpty, showingDeckPicker { closeDeckPicker() }
         }
-        .onDisappear {
-            if showingDeckPicker { closeDeckPicker() }
-        }
+        .onChange(of: selectedKind) { _, kind in swipe.selectionChanged(to: kind) }
     }
 
     /// Keep one full-width stage for every page. Each tray card gets its own
@@ -56,13 +52,17 @@ struct ExpandedView: View {
             ZStack(alignment: .bottom) {
                 if showingDeckPicker {
                     deckPickerOverview(width: geo.size.width, height: geo.size.height)
+                        .transition(reduceMotion ? .opacity
+                                    : .opacity.combined(with: .scale(scale: NotchMotion.pageScale)))
                 } else {
                     pageCard(width: geo.size.width, height: geo.size.height)
+                        .transition(.opacity)
                 }
                 if !showingDeckPicker && NotchContentLayout.showsDeckChrome(for: activities) {
                     deckChrome
                         .padding(.horizontal, NotchSpace.base * readability)
                         .padding(.bottom, NotchSpace.base * readability)
+                        .transition(.opacity)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -74,29 +74,30 @@ struct ExpandedView: View {
 
     @ViewBuilder
     private func pageCard(width: CGFloat, height: CGFloat) -> some View {
+        let page = displayedPage
         ZStack(alignment: .top) {
-            if pageDragOffset > 0, activities.indices.contains(clampedPage - 1) {
-                activityCard(at: clampedPage - 1, width: width, height: height)
-                    .offset(x: -width + pageDragOffset)
+            if swipe.offset > 0, activities.indices.contains(page - 1) {
+                activityCard(at: page - 1, width: width, height: height)
+                    .offset(x: -width + swipe.offset)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            if pageDragOffset < 0, activities.indices.contains(clampedPage + 1) {
-                activityCard(at: clampedPage + 1, width: width, height: height)
-                    .offset(x: width + pageDragOffset)
+            if swipe.offset < 0, activities.indices.contains(page + 1) {
+                activityCard(at: page + 1, width: width, height: height)
+                    .offset(x: width + swipe.offset)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            if activities.indices.contains(clampedPage) {
-                activityCard(at: clampedPage, width: width, height: height)
-                    .id(activities[clampedPage].id)
-                    .offset(x: pageDragOffset)
+            if activities.indices.contains(page) {
+                activityCard(at: page, width: width, height: height)
+                    .id(activities[page].id)
+                    .offset(x: swipe.offset)
                     .transition(pageTransition)
             }
         }
         .frame(width: width, height: height, alignment: .top)
-        .animation(NotchMotion.settle(reduceMotion: reduceMotion),
-                   value: activities.indices.contains(clampedPage) ? activities[clampedPage].id : nil)
+        .animation(NotchMotion.swap(),
+                   value: activities.indices.contains(page) ? activities[page].id : nil)
     }
 
     private func activityCard(at index: Int, width: CGFloat, height: CGFloat) -> some View {
@@ -135,13 +136,14 @@ struct ExpandedView: View {
             .background {
                 // The root paints the selected media page. A page entering
                 // during a drag needs its own wash (or black tray) until it
-                // becomes selected, so the background follows the card.
-                if index != clampedPage {
+                // settles, so the background follows the card.
+                if index != clampedPage || swipe.isSettling {
                     if case .media(let nowPlaying) = activities[index] {
                         MediaBackdrop(nowPlaying: nowPlaying,
                                       size: CGSize(width: width, height: height))
+                        .transition(.identity)
                     } else {
-                        Color.black
+                        Color.black.transition(.identity)
                     }
                 }
             }
@@ -152,23 +154,22 @@ struct ExpandedView: View {
             .onChanged { value in
                 guard !showingDeckPicker, !reduceMotion, activities.count > 1,
                       abs(value.translation.width) > abs(value.translation.height) * 1.1 else { return }
-                // A new drag takes ownership from any page settle still in
-                // flight; its completion must not change the page afterward.
-                swipeGeneration += 1
                 let distance = value.translation.width
                 let hasNeighbor = activities.indices.contains(clampedPage + (distance < 0 ? 1 : -1))
                 // A small resistant movement at either end acknowledges the
                 // gesture without suggesting that another page exists.
-                pageDragOffset = hasNeighbor
+                // A drag that starts while the last page is still settling
+                // continues from that page, which is already selected.
+                swipe.drag(to: hasNeighbor
                     ? min(width * 0.95, max(-width * 0.95, distance))
-                    : min(18, max(-18, distance * 0.15))
+                    : min(18, max(-18, distance * 0.15)))
             }
             .onEnded { value in
                 guard !showingDeckPicker, activities.count > 1,
                       abs(value.translation.width) > abs(value.translation.height) * 1.1 else {
-                    withAnimation(NotchMotion.pageRelease(from: pageDragOffset, to: 0,
+                    withAnimation(NotchMotion.pageRelease(from: swipe.offset, to: 0,
                                                          velocity: value.velocity.width, reduceMotion: reduceMotion)) {
-                        pageDragOffset = 0
+                        swipe.offset = 0
                     }
                     return
                 }
@@ -178,9 +179,9 @@ struct ExpandedView: View {
                 let commits = abs(value.translation.width) > width * 0.22 ||
                     abs(projected) > width * 0.42
                 guard activities.indices.contains(target), commits else {
-                    withAnimation(NotchMotion.pageRelease(from: pageDragOffset, to: 0,
+                    withAnimation(NotchMotion.pageRelease(from: swipe.offset, to: 0,
                                                          velocity: value.velocity.width, reduceMotion: reduceMotion)) {
-                        pageDragOffset = 0
+                        swipe.offset = 0
                     }
                     return
                 }
@@ -188,24 +189,21 @@ struct ExpandedView: View {
                     state.selectExpandedDeckPage(target, kinds: activityKinds)
                     return
                 }
-                swipeGeneration += 1
-                let generation = swipeGeneration
-                let targetKind = activities[target].kind
+                // The page is chosen on release and the slide only catches up
+                // to it, so a key or another swipe during the slide acts on
+                // the page the user has already turned to.
                 let destination = CGFloat(-direction) * width
-                withAnimation(NotchMotion.pageRelease(from: pageDragOffset, to: destination,
-                                                     velocity: value.velocity.width, reduceMotion: false),
-                              completionCriteria: .logicallyComplete) {
-                    pageDragOffset = destination
+                let release = NotchMotion.pageRelease(from: swipe.offset, to: destination,
+                                                      velocity: value.velocity.width, reduceMotion: false)
+                let generation = swipe.settle(from: activities[clampedPage].kind,
+                                              to: activities[target].kind)
+                state.selectExpandedDeckPage(target, kinds: activityKinds)
+                withAnimation(release, completionCriteria: .logicallyComplete) {
+                    swipe.offset = destination
                 } completion: {
-                    guard swipeGeneration == generation,
-                          activities.indices.contains(target),
-                          activities[target].kind == targetKind else { return }
                     var transaction = Transaction(animation: nil)
                     transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        state.selectExpandedDeckPage(target, kinds: activityKinds)
-                        pageDragOffset = 0
-                    }
+                    withTransaction(transaction) { swipe.finish(generation) }
                 }
             }
     }
@@ -217,8 +215,7 @@ struct ExpandedView: View {
         let selected = items.first { $0.kind == activities[clampedPage].kind }
         return HStack(spacing: NotchSpace.snug * readability) {
             Button {
-                showingDeckPicker = true
-                actions.holdNotchOpen(true)
+                withAnimation(NotchMotion.swap()) { showingDeckPicker = true }
             } label: {
                 HStack(spacing: NotchSpace.tight * readability) {
                     if let selected {
@@ -240,7 +237,8 @@ struct ExpandedView: View {
                 .frame(height: NotchSpace.mark * readability)
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(NotchObjectButtonStyle(cornerRadius: NotchSpace.mark * readability / 2,
+                                                reduceMotion: reduceMotion))
             .frame(maxWidth: 210 * readability, alignment: .leading)
             .accessibilityLabel("Choose card")
             .accessibilityValue(selected?.title ?? "")
@@ -267,44 +265,92 @@ struct ExpandedView: View {
     /// Scrollable overview inside the existing deck canvas. The frame is
     /// shared with every card, so opening the picker never changes the notch
     /// size or creates a floating panel that can be clipped by the display.
+    /// Being inside the pill, it needs no hold: leaving closes it like any card.
     private func deckPickerOverview(width: CGFloat, height: CGFloat) -> some View {
         NotchCardPicker(items: NotchDeckPickerItem.items(for: activityKinds),
                         selectedKind: activities.indices.contains(clampedPage) ? activities[clampedPage].kind : nil,
                         scale: readability, textScale: textScale, reduceMotion: reduceMotion,
                         onSelect: { kind in
                             guard let index = activityKinds.firstIndex(of: kind) else { return }
-                            withAnimation(NotchMotion.page(reduceMotion: reduceMotion)) {
-                                state.selectExpandedDeckPage(index, kinds: activityKinds)
-                            }
+                            state.selectExpandedDeckPage(index, kinds: activityKinds)
                             closeDeckPicker()
                         }, onClose: closeDeckPicker)
             .frame(width: width, height: height, alignment: .top)
     }
 
     private func closeDeckPicker() {
-        showingDeckPicker = false
-        actions.holdNotchOpen(false)
+        withAnimation(NotchMotion.swap()) { showingDeckPicker = false }
     }
 
     private var clampedPage: Int {
         state.resolvedExpandedDeckPage(for: activityKinds)
     }
 
-    private var activityKinds: [String] { activities.map(\.kind) }
-
-    private var pageTransition: AnyTransition {
-        guard !reduceMotion else { return .opacity }
-        let entering: Edge = state.expandedDeckDirection >= 0 ? .trailing : .leading
-        let leaving: Edge = state.expandedDeckDirection >= 0 ? .leading : .trailing
-        let scale = NotchMotion.pageScale
-        return .asymmetric(
-            insertion: .move(edge: entering)
-                .combined(with: .opacity)
-                .combined(with: .scale(scale: scale)),
-            removal: .move(edge: leaving)
-                .combined(with: .opacity)
-                .combined(with: .scale(scale: scale))
-        )
+    /// The card drawn at the centre of the deck: the selected one, except
+    /// while a released swipe is still sliding away from the page before it.
+    private var displayedPage: Int {
+        swipe.leavingKind.flatMap { activityKinds.firstIndex(of: $0) } ?? clampedPage
     }
 
+    private var selectedKind: String? {
+        activities.indices.contains(clampedPage) ? activities[clampedPage].kind : nil
+    }
+
+    private var activityKinds: [String] { activities.map(\.kind) }
+
+    /// A card arriving by key or because something else chose it. Only the
+    /// arrival moves: a leaving card keeps the direction it was drawn with, so
+    /// after a quick reversal it would slide off the wrong way.
+    private var pageTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        let shift = NotchMotion.swapShift * readability * (state.expandedDeckDirection >= 0 ? 1 : -1)
+        return .asymmetric(insertion: .offset(x: shift).combined(with: .opacity),
+                           removal: .opacity)
+    }
+}
+
+/// Where a page swipe has got to, separate from which page is selected.
+struct DeckSwipe: Equatable {
+    var offset: CGFloat = 0
+    /// The page a released swipe is sliding away from. The deck is drawn
+    /// around it until the slide lands, although its successor is selected.
+    private(set) var leavingKind: String?
+    private var targetKind: String?
+    private var generation = 0
+
+    var isSettling: Bool { leavingKind != nil }
+
+    /// Follows the pointer, taking over from any slide still in flight.
+    mutating func drag(to offset: CGFloat) {
+        reset()
+        self.offset = offset
+    }
+
+    /// Begins the slide to a page that is being selected now. Returns the
+    /// token its completion must present to `finish`.
+    mutating func settle(from leaving: String, to target: String) -> Int {
+        generation += 1
+        leavingKind = leaving
+        targetKind = target
+        return generation
+    }
+
+    /// Ends the slide, unless something has taken over since it began.
+    mutating func finish(_ token: Int) {
+        guard token == generation else { return }
+        reset()
+    }
+
+    /// Selecting any page but the one being slid to abandons the slide.
+    mutating func selectionChanged(to kind: String?) {
+        guard kind != targetKind || !isSettling else { return }
+        reset()
+    }
+
+    mutating func reset() {
+        generation += 1
+        offset = 0
+        leavingKind = nil
+        targetKind = nil
+    }
 }

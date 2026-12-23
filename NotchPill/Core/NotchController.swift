@@ -261,16 +261,22 @@ final class NotchController {
                     self.devReadyDismissItem?.cancel()      // hold the peek open
                     if self.geometry != nil { self.window?.makeKeyAndOrderFront(nil) }
                 } else {
-                    // Don't call resignKey() directly (system-owned). On send,
-                    // performReply activates the terminal which takes key away;
-                    // on cancel the nonactivating panel simply stops needing key.
                     // Only finished peeks fade; a waiting-only peek must not have
                     // a dismiss timer re-armed behind it.
                     if self.state.devReadyAlerts.contains(where: { $0.kind == .finished }) {
                         self.scheduleDevReadyDismiss()      // resume normal timeout
                     }
+                    self.returnKeyboardIfIdle()
                 }
             }
+            .store(in: &cancellables)
+
+        // Every way of closing the pill ends here, so none can forget.
+        state.$isExpanded
+            .removeDuplicates()
+            .filter { !$0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.returnKeyboardIfIdle() }
             .store(in: &cancellables)
     }
 
@@ -824,6 +830,27 @@ final class NotchController {
         applyWindowFrame(animated: true)
         window?.orderFrontRegardless()
         if takeKey { window?.makeKey() }
+    }
+
+    /// Gives the keyboard back once the pill has closed.
+    ///
+    /// A click makes the panel key, and a nonactivating panel stays key until
+    /// something else is clicked: the app behind it still looks frontmost while
+    /// everything typed goes to a closed notch, where Space toggles playback.
+    private func returnKeyboardIfIdle() {
+        guard let window, window.isKeyWindow,
+              !state.isExpanded, state.replyCompose == nil,
+              !interactionHold, keyboardCaptureObserver == nil else { return }
+        // With NotchPill itself in front (Settings is open), the keyboard
+        // belongs to that window rather than to another app.
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+           let other = NSApp.orderedWindows.first(where: {
+               $0 !== window && $0.isVisible && $0.canBecomeMain
+           }) {
+            other.makeKey()
+        } else {
+            NSApp.deactivate()
+        }
     }
 
     /// Hovering the notch inside another app's full-screen window reveals that

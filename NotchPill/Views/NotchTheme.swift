@@ -63,11 +63,23 @@ enum NotchMotion {
         reduceMotion ? floor : .spring(response: 0.52, dampingFraction: 0.92)
     }
 
-    /// Anything leaving. Quicker than arrival and deliberately not a spring —
-    /// overshoot on the way out reads as hesitation.
-    static func exit(reduceMotion: Bool) -> Animation {
-        reduceMotion ? floor : .easeIn(duration: 0.16)
+    /// One card replacing another in place: an arrow key, or the card
+    /// overview opening and closing.
+    ///
+    /// Short and front-loaded because these follow a key press or a click and
+    /// can be repeated quickly. It is the same under Reduce Motion, where only
+    /// opacity uses it: a 10ms cut hides that the card changed at all.
+    static func swap() -> Animation {
+        .timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
     }
+
+    /// How far a card slides while swapping in, in unscaled points. Enough to
+    /// show which way the deck moved without carrying copy across the island.
+    static let swapShift: CGFloat = 24
+
+    /// Expanded content arriving under Reduce Motion. The surface itself is
+    /// already full size, so this is purely the copy fading in.
+    static func reducedReveal() -> Animation { .easeOut(duration: 0.18) }
 
     /// The side of the island a surface spring carries.
     enum SurfaceAxis { case width, height }
@@ -208,7 +220,7 @@ enum NotchMotion {
     /// Chips return only after the expanded tree has finished collapsing.
     /// No delay: a re-hover can immediately hand them back to the opening.
     static func chipsReturn(reduceMotion: Bool) -> Animation {
-        reduceMotion ? floor : .easeIn(duration: 0.14)
+        reduceMotion ? reducedReveal() : .easeOut(duration: 0.14)
     }
 
     /// The gap between one object arriving and the next on the same card.
@@ -227,8 +239,7 @@ enum NotchMotion {
     /// mirror of `bump`: the same distance, the other way.
     static let press: CGFloat = 0.96
 
-    /// How far a page sits under its neighbours while sliding in, so the
-    /// swap reads as depth rather than a hard cut.
+    /// How far the card overview sits back while it fades in over a card.
     static let pageScale: CGFloat = 0.985
 
     /// How far a painted tile grows from while its wash lands.
@@ -405,8 +416,8 @@ struct NotchObjectButtonStyle: ButtonStyle {
             .overlay(shape.fill(.white.opacity(hovered ? NotchOpacity.wellFill : 0)))
             .overlay(shape.stroke(.white.opacity(hovered ? NotchOpacity.rim : 0), lineWidth: 0.5))
             .scaleEffect(configuration.isPressed && !reduceMotion ? NotchMotion.press : 1)
-            .animation(NotchMotion.settle(reduceMotion: reduceMotion), value: configuration.isPressed)
-            .animation(NotchMotion.exit(reduceMotion: reduceMotion), value: hovered)
+            .animation(NotchMotion.feedback(reduceMotion: reduceMotion), value: configuration.isPressed)
+            .animation(NotchMotion.feedback(reduceMotion: reduceMotion), value: hovered)
             .onHover { hovered = $0 }
     }
 }

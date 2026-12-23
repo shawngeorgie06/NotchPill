@@ -2808,6 +2808,21 @@ struct NotchHoverSequencingTests {
         #expect(state.expansionProgress == 0)
     }
 
+    @Test("under reduce motion the chips are not held back for an unseen spring")
+    func reducedMotionCollapseIsPrompt() async throws {
+        #expect(NotchState.collapseDuration(reduceMotion: true) < 0.1)
+        #expect(NotchState.collapseDuration(reduceMotion: false) == NotchState.hoverAnimationDuration)
+        let state = NotchState()
+        state.prefersReducedMotion = { true }
+        state.setExpanded(true)
+        try await Task.sleep(for: .milliseconds(50))
+        state.setExpanded(false)
+        #expect(state.isCollapsing)
+        // Well short of the spring's settle time, with room for a slow runner.
+        for _ in 0..<40 where state.isCollapsing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!state.isCollapsing)
+    }
+
     @Test("re-hovering mid-collapse cancels the pending finalisation")
     func reHoverCancelsCollapse() async throws {
         let state = NotchState()
