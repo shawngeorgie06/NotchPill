@@ -23,8 +23,9 @@ NOTCHPILL_DIAG=1 "build-dev/stage/NotchPill Dev.app/Contents/MacOS/NotchPill"
 
 It prints its results and quits in about two seconds, without showing a pill. Read the `ASSERT` lines: the exit code is 0 even when one fails, and no output means the app did not run.
 
-- The three `ASSERT window` lines and the `media burst` line must pass. On a Mac without a notch, a "no built-in notched display" message replaces the window lines.
-- `appSwitch burst` and `no duplicate renders` fail on `main` as well. The check leaves its fake track playing, and `NotchState.resolve()` always puts media ahead of an app switch. Do not count these two as a regression.
+- The three `ASSERT window` lines and the `media burst` line must pass. Without a usable notch, a "no built-in notched display" message replaces the window lines. An external display can stand in for the notch.
+- `appSwitch burst` and `no duplicate renders` fail on `main` as well. The check leaves its fake track playing, and `NotchState.resolve()` always puts media ahead of an app switch. The known result is `BURST emissions sequence: ["media"]`, with media count 1, appSwitch count 0 and total 1. Any other sequence or count is a change to explain.
+- Because of that, this check says nothing about app-switch hints. If you changed them, rely on `appSwitchBurst` in `NotchStateTests` and look at the hint in step 4.
 
 ## 3. Run the tests
 
@@ -48,21 +49,35 @@ To get pictures of the cards, put `TEST_RUNNER_NOTCHPILL_VISUAL_FIXTURE_DIR="$PW
 
 Two pills on one notch overlap, so ask before quitting the user's installed NotchPill, and reopen it when you finish.
 
-```bash
-./Scripts/build-dev.sh                 # stops the old dev app, installs and opens the new one
-./Scripts/build-dev.sh --uninstall     # remove it when finished
-```
-
-Always relaunch through this script. A fix that seems to do nothing is often an old build still running.
-
-To start with the card open or to see logs, quit the dev app and run its binary directly:
+Run the staged build from step 1 with a temporary home folder. Otherwise it would read, and use up, the real agent signals in `~/.notchpill`. The home folder does not cover preferences, so save those first:
 
 ```bash
-NOTCHPILL_FORCE_EXPAND=1 NOTCHPILL_LOG_STDOUT=1 \
-  "/Applications/NotchPill Dev.app/Contents/MacOS/NotchPill"
+NPHOME="$(mktemp -d /tmp/notchpill-home.XXXX)"; echo "$NPHOME"
+defaults export com.local.notchpill.dev "$NPHOME/dev-prefs.plist"
+pgrep -fl "NotchPill Dev"        # must print nothing; an old build still running hides your change
+CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_FORCE_EXPAND=1 NOTCHPILL_LOG_STDOUT=1 \
+  "build-dev/stage/NotchPill Dev.app/Contents/MacOS/NotchPill"
 ```
 
-The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
+`NOTCHPILL_FORCE_EXPAND` starts with the card open; leave it out to check opening and closing. In another shell, send a sample agent signal to the same folder:
+
+```bash
+HOME="$NPHOME" ./Scripts/notify-notchpill.sh "Sample finished" "Sample project" Terminal com.apple.Terminal
+```
+
+When finished, quit the app and put the settings back. The delete is needed because `import` alone keeps keys that the run added:
+
+```bash
+plutil -lint "$NPHOME/dev-prefs.plist" &&
+  { defaults delete com.local.notchpill.dev 2>/dev/null
+    defaults import com.local.notchpill.dev "$NPHOME/dev-prefs.plist"; }
+```
+
+Then delete the `$NPHOME` folder.
+
+Install the dev app only if the change needs it, for example to test Accessibility. `./Scripts/build-dev.sh` replaces `/Applications/NotchPill Dev.app`, and `./Scripts/build-dev.sh --uninstall` deletes that app and its settings. If either exists already, ask first and back up both, using `ditto` for the app and `defaults export` for the settings.
+
+The running pill still shows the real track, calendar and front app. This repository is public, so prefer the sample card pictures from step 3, and check any screenshot for private text before you attach it. The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
 
 ## Report
 
