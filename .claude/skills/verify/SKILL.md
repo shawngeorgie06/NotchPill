@@ -7,18 +7,30 @@ description: Build NotchPill and check that a change works in the real app. Use 
 
 Do steps 1 to 3 for every code change. Do step 4 when the change affects what the pill shows or how it reacts.
 
-## 1. Build the dev app
+The installed app keeps its settings and notification history under `com.local.notchpill`, and the dev app under `com.local.notchpill.dev`. Everything below runs under its own ids instead, so it cannot change either one.
+
+## 1. Build a copy to check
 
 ```bash
-./Scripts/build-dev.sh --no-install
+./Scripts/build-dev.sh --no-install &&
+  rm -rf build-dev/verify && mkdir -p build-dev/verify &&
+  ditto "build-dev/stage/NotchPill Dev.app" "build-dev/verify/NotchPill Verify.app" &&
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.notchpill.verify" \
+    -c "Set :CFBundleName NotchPill Verify" -c "Set :CFBundleDisplayName NotchPill Verify" \
+    "build-dev/verify/NotchPill Verify.app/Contents/Info.plist" &&
+  codesign --force --deep --options runtime --entitlements NotchPill/NotchPill.entitlements \
+    --sign "NotchPill Self-Signed" "build-dev/verify/NotchPill Verify.app"
+codesign -dv "build-dev/verify/NotchPill Verify.app" 2>&1 | grep ^Identifier   # com.local.notchpill.verify
 ```
 
-This makes `build-dev/stage/NotchPill Dev.app` without touching the installed NotchPill. It must be signed with `NotchPill Self-Signed`, which the script prints at the end. An ad-hoc signature makes macOS drop the Accessibility grant.
+Do not go on if the last line prints any other id. Do not run `build-dev.sh` without `--no-install`: that replaces `/Applications/NotchPill Dev.app` and opens it on the real agent signals in `~/.notchpill`.
 
 ## 2. Run the self-checks
 
 ```bash
-NOTCHPILL_DIAG=1 "build-dev/stage/NotchPill Dev.app/Contents/MacOS/NotchPill"
+NPHOME="$(mktemp -d /tmp/notchpill-home.XXXX)"; echo "$NPHOME"
+CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_DIAG=1 \
+  "build-dev/verify/NotchPill Verify.app/Contents/MacOS/NotchPill"
 ```
 
 It prints its results and quits in about two seconds, without showing a pill. Read the `ASSERT` lines: the exit code is 0 even when one fails, and no output means the app did not run.
@@ -35,11 +47,14 @@ Run these in order. The timing tests are separate so that load from the other te
 ./Scripts/setup-vendor.sh              # once per checkout
 xcodebuild test -quiet -project NotchPill.xcodeproj -scheme NotchPill \
   -destination 'platform=macOS,arch=arm64' -derivedDataPath /tmp/notchpill-tests \
-  CODE_SIGNING_ALLOWED=NO -skip-testing:NotchPillTests/ProcessRunnerDescendantTests
+  CODE_SIGNING_ALLOWED=NO PRODUCT_BUNDLE_IDENTIFIER=com.local.notchpill.verify-tests \
+  -skip-testing:NotchPillTests/ProcessRunnerDescendantTests
 xcodebuild test-without-building -quiet -project NotchPill.xcodeproj -scheme NotchPill \
   -destination 'platform=macOS,arch=arm64' -derivedDataPath /tmp/notchpill-tests \
   CODE_SIGNING_ALLOWED=NO -only-testing:NotchPillTests/ProcessRunnerDescendantTests
 ```
+
+Keep the `PRODUCT_BUNDLE_IDENTIFIER` setting. The tests run inside the app, and some save sample notifications. Without it, those go into the installed app's history.
 
 Keep the build folder outside any path that contains "claude", such as a worktree under `.claude/`. `aRecycledPidIsNotTheAgent` fails there, because the app recognises Claude by looking for that word in a process's path. Use a different folder for each checkout you test at the same time.
 
@@ -49,14 +64,13 @@ To get pictures of the cards, put `TEST_RUNNER_NOTCHPILL_VISUAL_FIXTURE_DIR="$PW
 
 Two pills on one notch overlap, so ask before quitting the user's installed NotchPill, and reopen it when you finish.
 
-Run the staged build from step 1 with a temporary home folder. Otherwise it would read, and use up, the real agent signals in `~/.notchpill`. The home folder does not cover preferences, so save those first:
+Run the copy from step 1 with the temporary home folder from step 2. In a new shell, set `NPHOME` to the printed folder first. Otherwise it would read, and use up, the real agent signals in `~/.notchpill`.
 
 ```bash
-NPHOME="$(mktemp -d /tmp/notchpill-home.XXXX)"; echo "$NPHOME"
-defaults export com.local.notchpill.dev "$NPHOME/dev-prefs.plist"
-pgrep -fl "NotchPill Dev"        # must print nothing; an old build still running hides your change
+pgrep -fl "NotchPill Verify"     # must print nothing; an old build still running hides your change
+defaults write com.local.notchpill.verify didCompleteFirstLaunch -bool true    # skips the welcome guide
 CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_FORCE_EXPAND=1 NOTCHPILL_LOG_STDOUT=1 \
-  "build-dev/stage/NotchPill Dev.app/Contents/MacOS/NotchPill"
+  "build-dev/verify/NotchPill Verify.app/Contents/MacOS/NotchPill"
 ```
 
 `NOTCHPILL_FORCE_EXPAND` starts with the card open; leave it out to check opening and closing. In another shell, send a sample agent signal to the same folder:
@@ -65,19 +79,23 @@ CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_FORCE_EXPAND=1 NOTCHPILL_LOG_STDOUT=1 \
 HOME="$NPHOME" ./Scripts/notify-notchpill.sh "Sample finished" "Sample project" Terminal com.apple.Terminal
 ```
 
-When finished, quit the app and put the settings back. The delete is needed because `import` alone keeps keys that the run added:
+This copy starts with default settings and no macOS permissions. Leave the calendar cards off, because turning one on asks for access to the user's real events. Grant it Accessibility only if the change needs that, and ask first.
+
+The pill still shows the real track and front app. This repository is public, so prefer the sample card pictures from step 3, and check any screenshot for private text before you attach it. The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
+
+## Clean up
+
+Quit the copy, then remove its settings and permissions:
 
 ```bash
-plutil -lint "$NPHOME/dev-prefs.plist" &&
-  { defaults delete com.local.notchpill.dev 2>/dev/null
-    defaults import com.local.notchpill.dev "$NPHOME/dev-prefs.plist"; }
+defaults delete com.local.notchpill.verify
+defaults delete com.local.notchpill.verify-tests
+tccutil reset All com.local.notchpill.verify
 ```
 
+`defaults` reports an error for an id that was never used, which is fine. If `tccutil` says there is no such bundle identifier, macOS never registered the copy; if you granted it a permission anyway, remove it by hand in System Settings.
+
 Then delete the `$NPHOME` folder.
-
-Install the dev app only if the change needs it, for example to test Accessibility. `./Scripts/build-dev.sh` replaces `/Applications/NotchPill Dev.app`, and `./Scripts/build-dev.sh --uninstall` deletes that app and its settings. If either exists already, ask first and back up both, using `ditto` for the app and `defaults export` for the settings.
-
-The running pill still shows the real track, calendar and front app. This repository is public, so prefer the sample card pictures from step 3, and check any screenshot for private text before you attach it. The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
 
 ## Report
 
