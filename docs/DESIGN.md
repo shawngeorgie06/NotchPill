@@ -7,7 +7,7 @@ The values live in [`NotchTheme.swift`](../NotchPill/Views/NotchTheme.swift). Us
 - The pill grows out of the hardware notch, so its surface is true black.
 - An open card's outline includes the whole notch. Nothing is drawn behind the camera.
 - Each card has one left edge. Metadata lines up on the right.
-- A colour has one meaning: green is working, orange is waiting for you. Do not use them as decoration.
+- For agent status, green is working and orange is waiting for you. Elsewhere green also marks added lines and orange a failed command. Do not use either as decoration.
 - Set text strength with the theme's primary, secondary and tertiary levels, not with a new grey.
 - If usage cards do not fit, scale them down. Do not make them scroll.
 
