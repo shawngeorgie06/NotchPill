@@ -39,5 +39,5 @@ Do not widen these. Fixing one is welcome; remove it from this list when you do.
 - The Claude usage card asks Claude's own command-line tool. Do not go back to reading Claude's Keychain item without asking the owner.
 - Send a tool's token only to that tool's own service. Never log one.
 - The command wrapper stores the program name, never its arguments.
-- **Copy Diagnostics** contains no prompt text. The `NOTCHPILL_LOG_*` flags can record agent text and project names, so do not share those logs.
+- **Copy Diagnostics** can include a session's title or the first words of its task, because clicking an agent row logs its name. Read the text before sharing it, and do not add more. The `NOTCHPILL_LOG_*` flags can record agent text and project names, so do not share those logs.
 - Ask the owner before adding an entitlement, a permission, a network destination, or anything that approves on the user's behalf.
