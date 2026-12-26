@@ -67,6 +67,9 @@ struct NotchCardPicker: View {
                         .frame(width: 28 * scale, height: 28 * scale)
                 }
                 .buttonStyle(NotchChromeButtonStyle(reduceMotion: reduceMotion))
+                // Not `onExitCommand`: that needs a focused view, and nothing
+                // here is focused after the click that opens the overview.
+                .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Back to selected card")
                 .help("Back to selected card")
             }
@@ -109,13 +112,14 @@ struct NotchCardPicker: View {
                 .scrollIndicators(.visible)
                 .scrollBounceBehavior(.basedOnSize)
                 .onAppear { if let selectedKind { proxy.scrollTo(selectedKind, anchor: .center) } }
+                // Arrow keys move the selection while the overview is open.
+                .onChange(of: selectedKind) { _, kind in if let kind { proxy.scrollTo(kind) } }
 
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(.horizontal, NotchSpace.section * scale)
         .padding(.vertical, NotchSpace.base * scale)
-        .onExitCommand(perform: onClose)
     }
 }
 
@@ -142,8 +146,8 @@ struct NotchChromeButtonStyle: ButtonStyle {
                     .strokeBorder(.white.opacity(selected ? 0.24 : hovered ? 0.12 : 0.04), lineWidth: 1))
                 .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
                 .onHover { hovered = $0 }
-                .animation(NotchMotion.paint(reduceMotion: reduceMotion), value: hovered)
-                .animation(NotchMotion.paint(reduceMotion: reduceMotion), value: configuration.isPressed)
+                .animation(NotchMotion.feedback(reduceMotion: reduceMotion), value: hovered)
+                .animation(NotchMotion.feedback(reduceMotion: reduceMotion), value: configuration.isPressed)
         }
     }
 }

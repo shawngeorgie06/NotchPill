@@ -69,9 +69,33 @@ struct NotchRootView: View {
             return NotchContentLayout.expandedDeckLayout(
                 metrics: metrics, activities: expandedActivities)
         }
-        return NotchContentLayout.collapsedLayout(metrics: metrics, chips: collapsedChips,
-                                                  showsAgentStrip: agentStrip != nil,
-                                                  showsPlanWindows: agentStrip?.showsPlanWindows == true)
+        return collapsedLayout
+    }
+
+    /// The compact row keeps its own size while it fades in under a closing card.
+    private var collapsedLayout: NotchContentLayoutMetrics {
+        NotchContentLayout.collapsedLayout(metrics: metrics, chips: collapsedChips,
+                                           showsAgentStrip: agentStrip != nil,
+                                           showsPlanWindows: agentStrip?.showsPlanWindows == true)
+    }
+
+    private var hasOverlay: Bool {
+        !state.renderedDevReadyAlerts.isEmpty || state.updateProgress != nil || state.replyCompose != nil
+    }
+
+    private var layers: (expanded: Bool, collapsed: Bool) {
+        Self.layers(isExpanded: state.isExpanded, isCollapsing: state.isCollapsing,
+                    hasOverlay: hasOverlay, reduceMotion: reduceMotion)
+    }
+
+    /// Which surfaces are in the tree. A closing card shrinks through where
+    /// the chips will be, so they wait for it to finish. Under Reduce Motion
+    /// it only fades, and waiting would leave the notch blank between the two
+    /// fades; the chips come in as the card goes out.
+    static func layers(isExpanded: Bool, isCollapsing: Bool, hasOverlay: Bool,
+                       reduceMotion: Bool) -> (expanded: Bool, collapsed: Bool) {
+        let expanded = isExpanded || isCollapsing || hasOverlay
+        return (expanded, !expanded || (reduceMotion && isCollapsing && !isExpanded && !hasOverlay))
     }
 
     private var frameSize: CGSize { contentLayout.size }
@@ -87,7 +111,14 @@ struct NotchRootView: View {
     /// The background and every expanded content mask use this same progress.
     private var surfaceProgress: CGFloat {
         if !state.renderedDevReadyAlerts.isEmpty { return state.devReadyPresentation }
+        // Reduce Motion keeps the surface at full size and fades it instead.
+        if reduceMotion { return 1 }
         return (state.isExpanded || state.isCollapsing) ? state.expansionProgress : 1
+    }
+
+    /// Whether the hover card is fading in place rather than growing.
+    private var fadesInPlace: Bool {
+        reduceMotion && (state.isExpanded || state.isCollapsing) && !hasOverlay
     }
 
     private var peekReplacementAnimation: Animation? {
@@ -156,13 +187,13 @@ struct NotchRootView: View {
     /// and the chips only return when the collapse finalises, so this branch
     /// is reached only by a leave that lands before the opening's first frame.
     static func chipCrossfade(opening: Bool, reduceMotion: Bool) -> Animation {
-        if reduceMotion { return .linear(duration: 0.01) }
-        return opening
-            ? NotchMotion.chipsYield(reduceMotion: false)
-            : .easeIn(duration: NotchState.hoverAnimationDuration * 0.4)
+        opening
+            ? NotchMotion.chipsYield(reduceMotion: reduceMotion)
+            : NotchMotion.chipsReturn(reduceMotion: reduceMotion)
     }
 
-    /// Collapse finalisation happens after the hover transaction has ended.
+    /// Collapse finalisation, when the chips return, happens after the hover
+    /// transaction has ended (under Reduce Motion they return as it begins).
     /// Give only the returning chips an insertion fade; removal still inherits
     /// the opening handoff, and neither the host nor the surface gets a new curve.
     static func chipTransition(reduceMotion: Bool) -> AnyTransition {
@@ -172,10 +203,28 @@ struct NotchRootView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if state.isExpanded || state.isCollapsing || !state.renderedDevReadyAlerts.isEmpty || state.updateProgress != nil || state.replyCompose != nil {
+            if layers.expanded {
                 expandedBackground
-            } else {
+                    .modifier(ReducedSurfaceFade(progress: fadesInPlace ? state.expansionProgress : 1,
+                                                 reduceMotion: reduceMotion))
+                    .transition(fadesInPlace ? .identity : .opacity)
+            }
+            if layers.collapsed {
                 collapsedBackground
+                    .transition(reduceMotion ? Self.chipTransition(reduceMotion: true) : .opacity)
+            }
+        }
+        .overlay(alignment: .top) {
+            if layers.collapsed {
+                ZStack(alignment: .top) {
+                    if !collapsedChips.isEmpty || agentStrip != nil {
+                        collapsedContent
+                            .mask(compactContentMask)
+                            .transition(Self.chipTransition(reduceMotion: reduceMotion))
+                    }
+                }
+                .animation(contentAnimation, value: state.activity)
+                .transition(Self.chipTransition(reduceMotion: reduceMotion))
             }
         }
         .overlay(alignment: .top) {
@@ -211,19 +260,14 @@ struct NotchRootView: View {
                 expandedContent
                     .modifier(SurfaceReveal(progress: state.expansionProgress,
                                             reduceMotion: reduceMotion))
-                    .animation(expandAnimation, value: state.expansionProgress)
-                    .mask(growingSurfaceMask(progress: state.expansionProgress))
+                    .animation(reduceMotion ? NotchMotion.reducedReveal() : expandAnimation,
+                               value: state.expansionProgress)
+                    .mask(growingSurfaceMask(progress: surfaceProgress))
                     .transition(.identity)
-            } else {
-                ZStack(alignment: .top) {
-                    if !collapsedChips.isEmpty || agentStrip != nil {
-                        collapsedContent
-                            .mask(compactContentMask)
-                            .transition(Self.chipTransition(reduceMotion: reduceMotion))
-                    }
-                }
-                .animation(contentAnimation, value: state.activity)
-                .transition(Self.chipTransition(reduceMotion: reduceMotion))
+                    // The closing tail is only a picture of the card. Nothing
+                    // in it may take a click, a drop or VoiceOver focus.
+                    .allowsHitTesting(state.isExpanded)
+                    .accessibilityHidden(!state.isExpanded)
             }
         }
         // Without the cross-fade the collapsed chips were removed instantly,
@@ -334,7 +378,7 @@ struct NotchRootView: View {
                                     notchHeight: metrics.notchHeight,
                                     progress: 1,
                                     hasPhysicalNotch: metrics.hasPhysicalNotch)
-                    .frame(width: frameSize.width, height: frameSize.height)
+                    .frame(width: collapsedLayout.size.width, height: collapsedLayout.size.height)
             }
         }
         .animation(contentAnimation, value: state.activity)
@@ -343,12 +387,12 @@ struct NotchRootView: View {
     private var agentStripSurface: some View {
         let floating = !metrics.hasPhysicalNotch
         let inset = floating ? ExpandedNotchShape.floatingGap : 0
-        let radius = min(collapsedChips.isEmpty ? 12 : 22, (frameSize.height - inset) / 2)
+        let radius = min(collapsedChips.isEmpty ? 12 : 22, (collapsedLayout.size.height - inset) / 2)
         return NotchShape(bottomRadius: radius, topRadius: floating ? radius : 0)
             .fill(Color.black)
-            .frame(width: frameSize.width, height: max(0, frameSize.height - inset))
+            .frame(width: collapsedLayout.size.width, height: max(0, collapsedLayout.size.height - inset))
             .padding(.top, inset)
-            .frame(width: frameSize.width, height: frameSize.height, alignment: .top)
+            .frame(width: collapsedLayout.size.width, height: collapsedLayout.size.height, alignment: .top)
     }
 
     private var compactContentMask: some View {
@@ -356,9 +400,9 @@ struct NotchRootView: View {
         let inset = floating ? ExpandedNotchShape.floatingGap : 0
         return NotchShape(bottomRadius: 22, topRadius: floating ? 22 : 0)
             .fill(Color.black)
-            .frame(width: frameSize.width, height: max(0, frameSize.height - inset))
+            .frame(width: collapsedLayout.size.width, height: max(0, collapsedLayout.size.height - inset))
             .padding(.top, inset)
-            .frame(width: frameSize.width, height: frameSize.height, alignment: .top)
+            .frame(width: collapsedLayout.size.width, height: collapsedLayout.size.height, alignment: .top)
     }
 
     private var expandedBackground: some View {
@@ -418,17 +462,18 @@ struct NotchRootView: View {
             if let strip = agentStrip {
                 AgentStripView(strip: strip, notchWidth: metrics.notchWidth,
                                notchHeight: NotchContentLayout.agentStripHeight(metrics: metrics))
-                    .frame(width: frameSize.width, height: NotchContentLayout.agentStripHeight(metrics: metrics))
+                    .frame(width: collapsedLayout.size.width, height: NotchContentLayout.agentStripHeight(metrics: metrics))
                     .transition(.opacity)
             } else {
                 Color.clear.frame(height: metrics.notchHeight)
             }
             if !collapsedChips.isEmpty {
-                CollapsedIndicatorsRow(chips: collapsedChips, readability: readabilityScale, textScale: textScale)
+                CollapsedIndicatorsRow(chips: collapsedChips, readability: collapsedLayout.readability,
+                                       textScale: collapsedLayout.textScale)
                     .padding(.top, 6)
             }
         }
-        .frame(width: frameSize.width, height: frameSize.height, alignment: .top)
+        .frame(width: collapsedLayout.size.width, height: collapsedLayout.size.height, alignment: .top)
     }
 
     private func devReadyContent(alerts: [DevReadyAlert]) -> some View {

@@ -13,6 +13,18 @@ final class NotchState: ObservableObject {
     /// spring that drives it so collapse finalisation cannot outlive or cut
     /// short the animation it is waiting for.
     static let hoverAnimationDuration: TimeInterval = NotchMotion.surfaceSettleDuration
+
+    /// How long a collapse keeps the expanded tree. Under Reduce Motion that is
+    /// its fade and a frame to finish it: any less cuts the fade off, and
+    /// waiting out a spring nobody sees would leave a gap before the chips.
+    static func collapseDuration(reduceMotion: Bool) -> TimeInterval {
+        reduceMotion ? NotchMotion.reducedRevealDuration + 0.02 : hoverAnimationDuration
+    }
+
+    /// Read at each collapse, so a change in System Settings applies at once.
+    var prefersReducedMotion: () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
     /// Notifications carry text and actions, so their entrance needs a touch
     /// more time than a hover surface to read as a deliberate motion.
     static let devReadyAnimationDuration: TimeInterval = 0.36
@@ -135,6 +147,25 @@ final class NotchState: ObservableObject {
 
     // MARK: - Hover
 
+    /// Whether a notification, the reply composer or an update is drawn where
+    /// the deck would be. The pill can stay expanded underneath, so the cards
+    /// themselves never hear that they have gone.
+    var deckIsCovered: Bool {
+        updateProgress != nil || replyCompose != nil || !devReadyAlerts.isEmpty
+    }
+
+    /// The question a typed digit would answer: the top one, and only while
+    /// it can be seen. Both an update and the composer are drawn over it.
+    var questionOnScreen: DevReadyAlert? {
+        Self.questionOnScreen(alerts: devReadyAlerts, compose: replyCompose, update: updateProgress)
+    }
+
+    static func questionOnScreen(alerts: [DevReadyAlert], compose: ReplyComposeState?,
+                                 update: UpdateProgress?) -> DevReadyAlert? {
+        guard compose == nil, update == nil else { return nil }
+        return DevReadyAlert.focusedQuestion(in: alerts)
+    }
+
     func setExpanded(_ expanded: Bool) {
         if expanded {
             collapseWorkItem?.cancel()
@@ -173,7 +204,8 @@ final class NotchState: ObservableObject {
             self.isCollapsing = false
         }
         collapseWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverAnimationDuration, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.collapseDuration(reduceMotion: prefersReducedMotion()),
+                                      execute: item)
     }
 
     func resolvedExpandedDeckPage(for kinds: [String]) -> Int {
@@ -605,5 +637,13 @@ struct ReplyComposeState: Equatable {
         mode == .planRevision
             ? "Tell Claude what to change before it starts."
             : targetAlert.replyContextText
+    }
+
+    /// Whether this only fills in the agent's message shown above the field.
+    /// The user did nothing, so it is no reason to take the keyboard.
+    func onlyAddsContext(to previous: ReplyComposeState?) -> Bool {
+        guard var previous, previous != self else { return false }
+        previous.targetAlert.agentMessage = targetAlert.agentMessage
+        return previous == self
     }
 }

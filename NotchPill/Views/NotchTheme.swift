@@ -63,11 +63,24 @@ enum NotchMotion {
         reduceMotion ? floor : .spring(response: 0.52, dampingFraction: 0.92)
     }
 
-    /// Anything leaving. Quicker than arrival and deliberately not a spring —
-    /// overshoot on the way out reads as hesitation.
-    static func exit(reduceMotion: Bool) -> Animation {
-        reduceMotion ? floor : .easeIn(duration: 0.16)
+    /// One card replacing another in place: an arrow key, or the card
+    /// overview opening and closing.
+    ///
+    /// Short and front-loaded because these follow a key press or a click and
+    /// can be repeated quickly. It is the same under Reduce Motion, where only
+    /// opacity uses it: a 10ms cut hides that the card changed at all.
+    static func swap() -> Animation {
+        .timingCurve(0.23, 1, 0.32, 1, duration: 0.18)
     }
+
+    /// How far a card slides while swapping in, in unscaled points. Enough to
+    /// show which way the deck moved without carrying copy across the island.
+    static let swapShift: CGFloat = 24
+
+    /// The hover's handoff under Reduce Motion, both ways: nothing changes
+    /// size, so the card, its surface and the chips only trade opacity.
+    static func reducedReveal() -> Animation { .easeOut(duration: reducedRevealDuration) }
+    static let reducedRevealDuration: TimeInterval = 0.18
 
     /// The side of the island a surface spring carries.
     enum SurfaceAxis { case width, height }
@@ -199,7 +212,7 @@ enum NotchMotion {
     /// clear to opaque, so the two cross-fade: earlier leaves an empty pill,
     /// later stacks both sets of text on top of each other.
     static func chipsYield(reduceMotion: Bool) -> Animation {
-        if reduceMotion { return floor }
+        if reduceMotion { return reducedReveal() }
         let start = surfaceTime(reaching: Double(revealStart))
         let end = surfaceTime(reaching: Double(revealEnd))
         return .easeInOut(duration: end - start).delay(start)
@@ -208,7 +221,7 @@ enum NotchMotion {
     /// Chips return only after the expanded tree has finished collapsing.
     /// No delay: a re-hover can immediately hand them back to the opening.
     static func chipsReturn(reduceMotion: Bool) -> Animation {
-        reduceMotion ? floor : .easeIn(duration: 0.14)
+        reduceMotion ? reducedReveal() : .easeOut(duration: 0.14)
     }
 
     /// The gap between one object arriving and the next on the same card.
@@ -227,8 +240,7 @@ enum NotchMotion {
     /// mirror of `bump`: the same distance, the other way.
     static let press: CGFloat = 0.96
 
-    /// How far a page sits under its neighbours while sliding in, so the
-    /// swap reads as depth rather than a hard cut.
+    /// How far the card overview sits back while it fades in over a card.
     static let pageScale: CGFloat = 0.985
 
     /// How far a painted tile grows from while its wash lands.
@@ -268,7 +280,26 @@ struct SurfaceReveal: ViewModifier, Animatable {
             // Always applied, at zero once settled: adding and removing the
             // modifier would change the view's identity and reset its state.
             .blur(radius: NotchMotion.arrivalBlur * (1 - focus))
-            .opacity(NotchMotion.contentOpacity(surfaceProgress: progress))
+            // Without a growing surface to make room there is nothing to wait
+            // for, so the reduced fade is the progress itself.
+            .opacity(reduceMotion ? Double(min(1, max(0, progress)))
+                     : NotchMotion.contentOpacity(surfaceProgress: progress))
+    }
+}
+
+/// Fades the expanded surface in place of growing it, for Reduce Motion.
+struct ReducedSurfaceFade: ViewModifier {
+    let progress: CGFloat
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if reduceMotion {
+            content
+                .opacity(Double(progress))
+                .animation(NotchMotion.reducedReveal(), value: progress)
+        } else {
+            content
+        }
     }
 }
 
@@ -405,8 +436,8 @@ struct NotchObjectButtonStyle: ButtonStyle {
             .overlay(shape.fill(.white.opacity(hovered ? NotchOpacity.wellFill : 0)))
             .overlay(shape.stroke(.white.opacity(hovered ? NotchOpacity.rim : 0), lineWidth: 0.5))
             .scaleEffect(configuration.isPressed && !reduceMotion ? NotchMotion.press : 1)
-            .animation(NotchMotion.settle(reduceMotion: reduceMotion), value: configuration.isPressed)
-            .animation(NotchMotion.exit(reduceMotion: reduceMotion), value: hovered)
+            .animation(NotchMotion.feedback(reduceMotion: reduceMotion), value: configuration.isPressed)
+            .animation(NotchMotion.feedback(reduceMotion: reduceMotion), value: hovered)
             .onHover { hovered = $0 }
     }
 }

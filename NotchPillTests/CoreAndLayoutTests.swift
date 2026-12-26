@@ -2097,6 +2097,25 @@ struct NotchStateReplyTests {
         #expect(s.replyCompose?.errorText == nil)
     }
 
+    @Test("the agent's message arriving late is not a reason to take the keyboard")
+    func lateContext() throws {
+        let s = NotchState()
+        let target = alert()
+        s.enqueueWaiting(target)
+        s.beginReply(to: target)
+        let opened = try #require(s.replyCompose)
+        #expect(!opened.onlyAddsContext(to: nil))
+        s.setAgentMessage("Shall I cut the release?", forAlert: target.id)
+        let enriched = try #require(s.replyCompose)
+        #expect(enriched.targetAlert.agentMessage != nil)
+        #expect(enriched.onlyAddsContext(to: opened))
+        s.setReplyError("boom")
+        let failed = try #require(s.replyCompose)
+        #expect(!failed.onlyAddsContext(to: enriched))
+        // The same failure on a retry has to bring the field back again.
+        #expect(!failed.onlyAddsContext(to: failed))
+    }
+
     @Test("cancelReply clears the composer")
     func cancels() {
         let s = NotchState()
@@ -2806,6 +2825,54 @@ struct NotchHoverSequencingTests {
         try await settle()
         #expect(!state.isCollapsing)
         #expect(state.expansionProgress == 0)
+    }
+
+    @Test("under reduce motion the chips are not held back for an unseen spring")
+    func reducedMotionCollapseIsPrompt() async throws {
+        // Long enough for the card to finish fading, and no longer.
+        let reduced = NotchState.collapseDuration(reduceMotion: true)
+        #expect(reduced >= NotchMotion.reducedRevealDuration)
+        #expect(reduced <= NotchMotion.reducedRevealDuration + 0.05)
+        #expect(NotchState.collapseDuration(reduceMotion: false) == NotchState.hoverAnimationDuration)
+        let state = NotchState()
+        state.prefersReducedMotion = { true }
+        state.setExpanded(true)
+        try await Task.sleep(for: .milliseconds(50))
+        state.setExpanded(false)
+        #expect(state.isCollapsing)
+        // Well short of the spring's settle time, with room for a slow runner.
+        for _ in 0..<40 where state.isCollapsing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!state.isCollapsing)
+    }
+
+    @Test("anything drawn over the deck counts as covering it, open or not")
+    func deckCoverage() {
+        let state = NotchState()
+        #expect(!state.deckIsCovered)
+        state.setExpanded(true)
+        #expect(!state.deckIsCovered)
+        let alert = DevReadyAlert(title: "Agent finished")
+        state.beginReply(to: alert)
+        #expect(state.deckIsCovered)
+        state.cancelReply()
+        #expect(!state.deckIsCovered)
+        state.enqueueDevReady([alert])
+        #expect(state.isExpanded)
+        #expect(state.deckIsCovered)
+    }
+
+    @Test("a question drawn over by an update or the composer takes no typed answer")
+    func coveredQuestionIsNotAnswerable() {
+        let state = NotchState()
+        let question = DevReadyAlert(title: "Permission needed", kind: .waiting)
+        state.enqueueWaiting(question)
+        #expect(state.questionOnScreen?.id == question.id)
+        state.updateProgress = UpdateProgress(version: "9.9", phase: .downloading, fraction: 0.5)
+        #expect(state.questionOnScreen == nil)
+        state.updateProgress = nil
+        #expect(state.questionOnScreen?.id == question.id)
+        state.beginReply(to: question)
+        #expect(state.questionOnScreen == nil)
     }
 
     @Test("re-hovering mid-collapse cancels the pending finalisation")

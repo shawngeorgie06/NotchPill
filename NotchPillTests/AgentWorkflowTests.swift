@@ -43,6 +43,17 @@ struct FocusedActivityTests {
         #expect(DevReadyAlert.focusOrdered([finished, waiting]).first?.id == waiting.id)
     }
 
+    @Test("typed answers go to the question on top, not the oldest")
+    func focusedQuestionMatchesDisplay() {
+        let older = DevReadyAlert(title: "older", kind: .waiting, createdAt: 10)
+        let newer = DevReadyAlert(title: "newer", kind: .waiting, createdAt: 20)
+        let finished = DevReadyAlert(title: "done", kind: .finished, createdAt: 30)
+        let alerts = [older, newer, finished]
+        #expect(DevReadyAlert.focusedQuestion(in: alerts)?.id == newer.id)
+        #expect(DevReadyAlert.focusOrdered(alerts).first?.id == newer.id)
+        #expect(DevReadyAlert.focusedQuestion(in: [finished]) == nil)
+    }
+
     @Test("the newest completion leads when nothing needs attention")
     func newestFinishedWins() {
         let older = DevReadyAlert(title: "older", kind: .finished, createdAt: 10)
@@ -2380,6 +2391,14 @@ struct PermissionAnswerabilityTests {
     func respectsSetting() {
         #expect(alert(delivery: "decision", requestId: "r1")
             .canAnswerFromNotch(replyEnabled: false) == false)
+    }
+
+    @Test("A typed digit answers only while the buttons it stands for are shown")
+    func typedDigitFollowsButtons() {
+        let a = alert(delivery: "decision", requestId: "r1")
+        #expect(a.typedOption(for: "1", replyEnabled: true)?.label == "Allow")
+        #expect(a.typedOption(for: "9", replyEnabled: true) == nil)
+        #expect(a.typedOption(for: "1", replyEnabled: false) == nil)
     }
 
     @Test("A stale request is not answerable — the hook gave up long ago")

@@ -490,6 +490,14 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         }
     }
 
+    /// The option a typed character picks. A key answers only when the row
+    /// draws the buttons it stands for, so turning answers off covers both.
+    @MainActor
+    func typedOption(for characters: String, replyEnabled: Bool) -> QuestionOptionChoice? {
+        guard canAnswerFromNotch(replyEnabled: replyEnabled) else { return nil }
+        return parsedQuestion?.options.first { $0.keycap.lowercased() == characters }
+    }
+
     /// Whether the row should draw answer buttons at all.
     ///
     /// Lives here rather than in the view because the height budget has to make
@@ -711,6 +719,12 @@ extension DevReadyAlert {
             if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
             return (lhs.createdAt ?? 0) > (rhs.createdAt ?? 0)
         }
+    }
+
+    /// The question drawn at the top, which is the one a typed digit answers.
+    /// Never a queued one: two questions often offer the same digits.
+    static func focusedQuestion(in alerts: [DevReadyAlert]) -> DevReadyAlert? {
+        focusOrdered(alerts).first { $0.kind == .waiting }
     }
 }
 
