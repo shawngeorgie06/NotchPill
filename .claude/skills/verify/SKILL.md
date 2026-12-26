@@ -66,26 +66,28 @@ To get pictures of the cards, put `TEST_RUNNER_NOTCHPILL_VISUAL_FIXTURE_DIR="$PW
 
 ## 4. Look at the running app
 
-Two pills on one notch overlap, so ask before quitting the user's installed NotchPill, and reopen it when you finish.
+Two pills on one notch overlap, so ask before quitting the user's installed NotchPill, and reopen it when you finish. If they say no, use the card pictures from step 3 and report the running app as unchecked.
 
 Run the copy from step 1 with the temporary home folder from step 2. In a new shell, set `NPHOME` to the printed folder first. Otherwise it would read, and use up, the real agent signals in `~/.notchpill`.
 
 ```bash
 pgrep -fl "NotchPill Verify"     # must print nothing; an old build still running hides your change
 defaults write com.local.notchpill.verify didCompleteFirstLaunch -bool true    # skips the welcome guide
+defaults write com.local.notchpill.verify showCollapsedMedia -bool false
+defaults write com.local.notchpill.verify showExpandedMedia -bool false
 CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_FORCE_EXPAND=1 NOTCHPILL_LOG_STDOUT=1 \
   "build-dev/verify/NotchPill Verify.app/Contents/MacOS/NotchPill"
 ```
 
-`NOTCHPILL_FORCE_EXPAND` starts with the card open; leave it out to check opening and closing. In another shell, send a sample agent signal to the same folder:
+`NOTCHPILL_FORCE_EXPAND` starts with the card open; leave it out to check opening and closing. In another shell, set `NPHOME` to the printed folder and send a sample agent signal to it:
 
 ```bash
-HOME="$NPHOME" ./Scripts/notify-notchpill.sh "Sample finished" "Sample project" Terminal com.apple.Terminal
+HOME="${NPHOME:?}" ./Scripts/notify-notchpill.sh "Sample finished" "Sample project" Terminal com.apple.Terminal
 ```
 
 This copy has default settings, except that step 2 turned the calendar off. Leave it off, because it reads the user's real events. Grant it Accessibility only if the change needs that, and ask first.
 
-The pill still shows the real track and front app. This repository is public, so prefer the sample card pictures from step 3, and check any screenshot for private text before you attach it. The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
+The media cards are off because their buttons control whatever the user is really playing. Check media changes with the tests and card pictures. The pill still shows the real front app. This repository is public, so prefer the sample card pictures from step 3, and check any screenshot for private text before you attach it. The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
 
 ## Clean up
 
