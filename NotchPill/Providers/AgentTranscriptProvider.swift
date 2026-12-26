@@ -19,10 +19,8 @@ import Foundation
 /// hooks exist. And a transcript records no terminal, so there is no bundle id
 /// to focus or type into.
 ///
-/// When hooks *are* installed both paths fire for the same turn. They are made
-/// to collide on purpose: this emits the same title, subtitle and sessionId the
-/// hooks do, so `DevReadyDedup` suppresses whichever arrives second. The hook
-/// wins in practice because it fires immediately while this waits for quiet.
+/// Hooks and observers report the same producer turn identity when available.
+/// The hook usually wins because it fires while this observer waits for quiet.
 @MainActor
 final class AgentTranscriptProvider {
     var onDevReady: ((DevReadyAlert) -> Void)?
@@ -216,6 +214,8 @@ final class AgentTranscriptProvider {
             // `agent_message`.
             if payload != nil { return false }
             if kind.contains("assistant") || kind.contains("agent") || role == "assistant" {
+                let stopReason = ((obj["message"] as? [String: Any])?["stop_reason"] as? String)?.lowercased()
+                if stopReason == "tool_use" { return false }
                 return true
             }
             // An unrecognised record type is not evidence of a finished turn.
@@ -314,8 +314,7 @@ final class AgentTranscriptProvider {
         return cmux.pane(forSession: id)?.title
     }
 
-    /// Builds a peek matching what the hooks emit, so the two dedup against
-    /// each other rather than double-peeking.
+    /// Carries the same producer event identity as the hook.
     private func alert(for url: URL) -> DevReadyAlert? {
         let isCodex = url.path.contains("/.codex/")
         // Codex's filename is `rollout-<timestamp>-<id>`; the hooks send the bare
@@ -327,63 +326,113 @@ final class AgentTranscriptProvider {
         // Four sub-agents meant four "finished" pings before the orchestrator
         // had done anything, and each carried its own `agent-…` filename as the
         // session id, which no window can be resolved from.
+        let tail = tailText(of: url) ?? ""
         let identity = isCodex
             ? AgentSessionScanner.SidechainIdentity()
             // The tail rather than the head: every record carries `isSidechain`,
             // `agentId` and the parent's `sessionId`, so the newest ones answer
             // this as well as the first and are already being read here.
-            : tailText(of: url)
-                .map(AgentSessionScanner.sidechainIdentity(in:))
-                ?? AgentSessionScanner.SidechainIdentity()
-        let sessionId = (isCodex ? firstValue(in: url, key: "id") : nil)
-            ?? (identity.isSidechain ? identity.parentSessionId : nil)
+            : AgentSessionScanner.sidechainIdentity(in: tail)
+        let nativeID = isCodex ? firstValue(in: url, key: "id") : nil
+        let codexChild = isCodex ? headText(of: url).flatMap(AgentSessionScanner.codexSubagent(in:)) : nil
+        let pathAgent = AgentSessionScanner.subagentId(from: url)
+        let childID = identity.isSidechain || pathAgent != nil ? (identity.agentId ?? pathAgent) : nil
+        let sessionId = codexChild?.parentID ?? nativeID
+            ?? (childID != nil ? identity.parentSessionId ?? AgentSessionScanner.parentSessionId(ofPath: url.path) : nil)
             ?? url.deletingPathExtension().lastPathComponent
         guard let project = projectName(for: url, isCodex: isCodex) else { return nil }
         let branch = gitBranch(for: url, isCodex: isCodex)
+        let completion = Self.completion(in: tail, isCodex: isCodex)
         return DevReadyAlert(
             // The project folder was the whole title, and for a session run
             // from a home directory that is the word "home" — which says
             // nothing about what just finished. cmux names each session after
             // its work, so prefer that when it has one.
-            title: isCodex ? Self.codexFinishedTitle(
-                project: project,
-                task: tailText(of: url).flatMap(AgentSessionScanner.codexLastPrompt(in:))
-            ) : (cmuxTitle(forSession: sessionId) ?? project),
+            title: codexChild.map { $0.name ?? "Codex subagent" }
+                ?? (isCodex ? Self.codexFinishedTitle(project: project)
+                    : (childID == nil ? cmuxTitle(forSession: sessionId) ?? project
+                       : childTitle(for: url, identity: identity))),
             // Both fire, but they must never read the same. A sub-agent says
             // which one it was — "Code Reviewer finished" — so a ping mid-run
             // is not mistaken for the turn being over.
-            subtitle: Self.finishedSubtitle(identity: identity, branch: branch),
+            subtitle: Self.finishedSubtitle(
+                identity: codexChild.map { .init(isSidechain: true, agentType: $0.name) } ?? identity,
+                branch: branch),
             source: isCodex ? "Codex" : "Claude Code",
             agent: isCodex ? "codex" : "claude-code",
             // Deliberately no bundleId: nothing here says which terminal the
             // session runs in, and guessing would focus the wrong window.
             bundleId: nil,
             kind: .finished,
-            createdAt: Date().timeIntervalSince1970,
+            createdAt: completion.timestamp ?? Date().timeIntervalSince1970,
             sessionId: sessionId,
-            agentMessage: tailText(of: url).flatMap {
-                AgentSessionScanner.lastAgentMessage(in: $0, isCodex: isCodex)
-            }
+            agentMessage: AgentSessionScanner.lastAgentMessage(in: tail, isCodex: isCodex),
+            eventId: completion.id,
+            subagentId: codexChild == nil ? childID : nativeID
         )
     }
 
-    /// Keep the no-hook path in lockstep with `codex-notify.sh`. Codex often
-    /// runs inside a generated workspace called `w`; it is a valid directory,
-    /// but a one-letter completion title gives no useful information. A real
-    /// user request wins, then a meaningful project name, then a truthful
-    /// generic fallback.
-    nonisolated static func codexFinishedTitle(project: String, task: String?) -> String {
-        let cleanedTask = task?
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanedTask, cleanedTask.count >= 12, cleanedTask.contains(" ") {
-            return String(cleanedTask.prefix(140))
+    private func childTitle(for url: URL, identity: AgentSessionScanner.SidechainIdentity) -> String {
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            defer { try? handle.close() }
+            if let data = try? handle.read(upToCount: 262_144),
+               let prompt = AgentSessionScanner.sidechainPrompt(in: String(decoding: data, as: UTF8.self)),
+               AgentSession.isHumanTitle(prompt) {
+                return String(prompt.prefix(140))
+            }
         }
+        if let type = identity.agentType, AgentSession.isHumanTitle(type) {
+            return AgentSession.prettifyAgentType(type)
+        }
+        return "Claude subagent"
+    }
 
+    nonisolated static func completion(in tail: String, isCodex: Bool)
+        -> (id: String?, timestamp: TimeInterval?) {
+        for line in tail.split(separator: "\n").reversed() {
+            guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            else { continue }
+            let id: String?
+            if isCodex, let payload = row["payload"] as? [String: Any] {
+                if payload["type"] as? String == "task_started" { break }
+                guard payload["type"] as? String == "task_complete" else { continue }
+                id = payload["turn_id"] as? String
+            } else if !isCodex, row["type"] as? String == "user" {
+                if Self.isRealClaudeUserPrompt(row) { break }
+                continue
+            } else if !isCodex, row["type"] as? String == "assistant" {
+                if ((row["message"] as? [String: Any])?["stop_reason"] as? String)?.lowercased() == "tool_use" {
+                    continue
+                }
+                id = row["uuid"] as? String
+            } else {
+                continue
+            }
+            let date = (row["timestamp"] as? String).flatMap {
+                (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse($0))
+                    ?? (try? Date.ISO8601FormatStyle().parse($0))
+            }
+            return (id, date?.timeIntervalSince1970)
+        }
+        return (nil, nil)
+    }
+
+    private nonisolated static func isRealClaudeUserPrompt(_ row: [String: Any]) -> Bool {
+        if row["isMeta"] as? Bool == true { return false }
+        let content = (row["message"] as? [String: Any])?["content"]
+        if let text = content as? String {
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if let blocks = content as? [[String: Any]] {
+            return !blocks.isEmpty && blocks.contains { ($0["type"] as? String) != "tool_result" }
+        }
+        return false
+    }
+
+    nonisolated static func codexFinishedTitle(project: String) -> String {
         let cleanedProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
         let unhelpfulProjects = ["w", "tmp", "work"]
-        if cleanedProject.count >= 3,
+        if cleanedProject.count >= 3, !AgentSession.isTransportLabel(cleanedProject),
            !unhelpfulProjects.contains(cleanedProject.lowercased()) {
             return cleanedProject
         }
@@ -395,7 +444,10 @@ final class AgentTranscriptProvider {
     /// the cwd inside the transcript instead.
     private func projectName(for url: URL, isCodex: Bool) -> String? {
         if !isCodex {
-            return Self.claudeProjectName(fromDirectory: url.deletingLastPathComponent().lastPathComponent)
+            let dir = url.deletingLastPathComponent()
+            let project = dir.lastPathComponent == "subagents"
+                ? dir.deletingLastPathComponent().deletingLastPathComponent() : dir
+            return Self.claudeProjectName(fromDirectory: project.lastPathComponent)
         }
         guard let cwd = firstValue(in: url, key: "cwd") else { return nil }
         return Self.displayName(forPath: cwd)
@@ -430,20 +482,13 @@ final class AgentTranscriptProvider {
     /// the file is scanned — session metadata is written up front, and these
     /// transcripts run to megabytes.
     private func firstValue(in url: URL, key: String) -> String? {
+        headText(of: url).flatMap { AgentSessionScanner.firstValue(in: $0, key: key) }
+    }
+
+    private func headText(of url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 32_768),
-              let text = String(data: data, encoding: .utf8) else { return nil }
-        for line in text.split(separator: "\n") {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
-            else { continue }
-            if let value = obj[key] as? String, !value.isEmpty { return value }
-            // Codex wraps each record: {"timestamp":…,"type":…,"payload":{"cwd":…}}
-            if let payload = obj["payload"] as? [String: Any],
-               let value = payload[key] as? String, !value.isEmpty {
-                return value
-            }
-        }
-        return nil
+        guard let data = try? handle.read(upToCount: 32_768) else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 }

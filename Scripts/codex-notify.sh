@@ -10,8 +10,8 @@
 #   command = "…/Scripts/codex-notify.sh PermissionRequest"
 #   (same for Stop and SubagentStop)
 #
-# Stop/SubagentStop: peek labelled with the active task when it can be recovered
-# from the local transcript, falling back to the project folder and host app.
+# Stop/SubagentStop: use the conversation's durable title or a readable
+# project or agent label.
 #
 # PermissionRequest: Codex is blocked asking to approve something; sends a
 # kind=waiting peek carrying the request text.
@@ -61,75 +61,43 @@ BRANCH="$(git -C "$CWD" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 # NotchPill's one-waiting-peek-per-session rule works identically here.
 SESSION_ID="$(json_field session_id)"
 
-# A generated Codex workspace is often just `w`, which is technically the
-# project folder but says nothing about the work that needs attention. The
-# session transcript already contains the newest user request, so recover that
-# locally without contacting any service. The hook remains fast: it reads only
-# the last 256 KB of its own session file, and only after validating the id
-# before it becomes part of a filename pattern.
-codex_task() {
-  [[ "$SESSION_ID" =~ ^[A-Za-z0-9-]{8,128}$ ]] || return 0
-  local file
-  file="$(find "$HOME/.codex/sessions" -type f -name "*-${SESSION_ID}.jsonl" -print -quit 2>/dev/null || true)"
-  [[ -r "$file" ]] || return 0
-  /usr/bin/python3 - "$file" <<'PY' 2>/dev/null
-import json, sys
-
+# The session index names the conversation. A recent rollout message may be
+# a follow-up or injected by the host, so it cannot serve as the thread title.
+SESSION_TITLE="$(
+  /usr/bin/python3 - "${CODEX_HOME:-$HOME/.codex}/session_index.jsonl" "$SESSION_ID" <<'PY'
+import json, re, sys
+title = ""
 try:
-    with open(sys.argv[1], "rb") as f:
-        f.seek(0, 2)
-        f.seek(max(0, f.tell() - 262_144))
-        text = f.read().decode("utf-8", "replace")
+    with open(sys.argv[1], encoding="utf-8") as index:
+        for line in index:
+            try:
+                record = json.loads(line)
+                if record.get("id") == sys.argv[2] and isinstance(record.get("thread_name"), str):
+                    title = record["thread_name"]
+            except (ValueError, AttributeError):
+                continue
 except OSError:
-    raise SystemExit
-
-handoff = "The following is the Codex agent history "
-for line in reversed(text.splitlines()):
-    try:
-        payload = json.loads(line).get("payload", {})
-    except (json.JSONDecodeError, AttributeError):
-        continue
-    if payload.get("type") == "user_message":
-        message = payload.get("message")
-    elif payload.get("role") == "user":
-        message = " ".join(item.get("text", "") for item in payload.get("content", [])
-                           if item.get("type") == "input_text")
-    else:
-        continue
-    if not isinstance(message, str):
-        continue
-    message = " ".join(message.split()).strip()
-    if not message or message.startswith(handoff):
-        continue
-    print(message[:140])
-    break
+    pass
+title = " ".join(title.split())
+lower = title.lower()
+is_delegate_transport = (
+    lower == "delegate task"
+    or bool(re.match(r"^delegate task(?:\s*[:_-]?\s*(?:[0-9a-f]{4,}|[0-9]+|command:mcp:\S*|thread:\S*|mcp:\S*))+$", lower))
+)
+if title and not is_delegate_transport and not lower.startswith((
+    "delegate-task", "thread:delegated-task:", "mcp:launch:", "command:mcp:",
+    "[t3 code:", "the following is the codex agent history"
+)):
+    print(title[:140])
 PY
-}
-
-TASK="$(codex_task)"
-
-# “continue”, “yes”, and similarly short follow-ups are real requests but make
-# terrible notification titles. Prefer the task only when it can stand on its
-# own, otherwise use an honest, specific status instead of a one-character
-# generated workspace name.
-task_is_useful() {
-  [[ ${#TASK} -ge 12 && "$TASK" == *" "* ]]
-}
-
-project_is_useful() {
-  [[ ${#PROJECT} -ge 3 && "$PROJECT" != "w" && "$PROJECT" != "tmp" && "$PROJECT" != "work" ]]
-}
+)"
 
 finished_title() {
-  if task_is_useful; then printf '%s' "$TASK"
-  elif project_is_useful; then printf '%s' "$PROJECT"
+  if [[ -n "$SESSION_TITLE" ]]; then printf '%s' "$SESSION_TITLE"
+  elif [[ ! "$PROJECT" =~ ^t3-[0-9a-f]{6,}-[0-9a-f]{6,}$ ]] &&
+       [[ ${#PROJECT} -ge 3 && "$PROJECT" != "tmp" && "$PROJECT" != "work" ]]; then
+    printf '%s' "$PROJECT"
   else printf '%s' "Codex finished"
-  fi
-}
-
-waiting_title() {
-  if task_is_useful; then printf '%s' "$TASK"
-  else printf '%s' "Codex needs your approval"
   fi
 }
 
@@ -162,6 +130,39 @@ notify() {
   disown 2>/dev/null || true
 }
 
+TURN_ID="$(json_field turn_id)"
+if [[ "$EVENT" == "Stop" && -z "$TURN_ID" ]]; then
+  transcript="$(json_field transcript_path)"
+  if [[ ! -r "$transcript" && "$SESSION_ID" =~ ^[a-fA-F0-9-]{36}$ ]]; then
+    transcript="$(find "${CODEX_HOME:-$HOME/.codex}/sessions" -name "*-${SESSION_ID}.jsonl" -print -quit 2>/dev/null || true)"
+  fi
+  if [[ -r "$transcript" ]]; then
+    TURN_ID="$(/usr/bin/python3 - "$transcript" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as transcript:
+        transcript.seek(0, 2)
+        transcript.seek(max(0, transcript.tell() - 262144))
+        tail = transcript.read()
+except OSError:
+    raise SystemExit
+for line in reversed(tail.splitlines()):
+    try:
+        record = json.loads(line)
+        payload = record.get("payload", {})
+    except (ValueError, AttributeError):
+        continue
+    if record.get("type") == "event_msg" and payload.get("type") in ("task_started", "task_complete"):
+        print(payload.get("turn_id") or "")
+        break
+PY
+)"
+  fi
+fi
+if [[ "$EVENT" == "SubagentStop" ]]; then
+  export NOTCHPILL_SUBAGENT_ID="$(json_field agent_id)"
+  AGENT_NAME="$(json_field agent_type)"
+fi
 case "$EVENT" in
   PermissionRequest)
     # Codex's PermissionRequest payload has not been captured from a live
@@ -218,14 +219,20 @@ case "$EVENT" in
     # desktop app there is no TUI to type into at all — so say so in the signal
     # rather than leaving NotchPill to infer it from the agent name. The peek
     # still shows the question and focuses the session on tap.
-    notify "$(waiting_title)" "waiting${BRANCH:+ · $BRANCH}" "$HOST_NAME" "$HOST_BUNDLE" \
+    export NOTCHPILL_TOOL_NAME="$(json_field tool_name)"
+    export NOTCHPILL_TURN_ID="$TURN_ID"
+    export NOTCHPILL_EVENT_ID="$(json_field tool_use_id)"
+    [[ -n "$NOTCHPILL_EVENT_ID" ]] || export NOTCHPILL_EVENT_ID="$(json_field request_id)"
+    notify "${SESSION_TITLE:-Codex needs your approval}" "waiting${BRANCH:+ · $BRANCH}" "$HOST_NAME" "$HOST_BUNDLE" \
            "codex" "waiting" "$MESSAGE" "$SESSION_ID" "" "none"
     ;;
   SubagentStop)
-    notify "$(finished_title)" "subagent finished${BRANCH:+ · $BRANCH}" "$HOST_NAME" "$HOST_BUNDLE" \
+    export NOTCHPILL_EVENT_ID="$TURN_ID"
+    notify "${AGENT_NAME:-Codex subagent}" "subagent finished${BRANCH:+ · $BRANCH}" "$HOST_NAME" "$HOST_BUNDLE" \
            "codex" "finished" "" "$SESSION_ID"
     ;;
-  *)
+  Stop)
+    export NOTCHPILL_EVENT_ID="$TURN_ID"
     notify "$(finished_title)" "finished${BRANCH:+ · $BRANCH}" "$HOST_NAME" "$HOST_BUNDLE" \
            "codex" "finished" "" "$SESSION_ID"
     ;;

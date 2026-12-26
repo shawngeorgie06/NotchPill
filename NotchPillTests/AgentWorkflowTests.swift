@@ -694,11 +694,10 @@ struct AgentDisplayNameTests {
         #expect(session(title: "Improve room finder").displayName == "Improve room finder")
     }
 
-    // "which agent is this?" means the persona doing the work.
-    @Test("a running sub-agent is still the most specific answer")
-    func subagentWins() {
+    @Test("a running subagent shows the actual task")
+    func taskWins() {
         #expect(session(subagent: "code-reviewer", title: "Improve room finder")
-            .displayName == "Code Reviewer")
+            .displayName == "Improve room finder")
     }
 
     @Test("an empty title is not a name")

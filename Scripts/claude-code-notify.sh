@@ -31,10 +31,21 @@ except Exception: pass" 2>/dev/null || true
   fi
 }
 
+PAYLOAD_EVENT="$(json_field hook_event_name)"
+[[ -n "$PAYLOAD_EVENT" ]] && EVENT="$PAYLOAD_EVENT"
+
 # Working directory → project name. Fall back to the env/CWD the hook runs in.
 CWD="$(json_field cwd)"
 [[ -n "$CWD" ]] || CWD="${CLAUDE_PROJECT_DIR:-$PWD}"
 PROJECT="$(basename "$CWD" 2>/dev/null || true)"
+if [[ "$PROJECT" =~ ^t3-[0-9a-f]{6,}-[0-9a-f]{6,}$ ]]; then
+  PARENT_PROJECT="$(basename "$(dirname "$CWD")" 2>/dev/null || true)"
+  if [[ ${#PARENT_PROJECT} -ge 3 && "$PARENT_PROJECT" != "worktrees" && "$PARENT_PROJECT" != "tmp" && "$PARENT_PROJECT" != "work" ]]; then
+    PROJECT="$PARENT_PROJECT"
+  else
+    PROJECT="Claude Code"
+  fi
+fi
 [[ -n "$PROJECT" ]] || PROJECT="project"
 
 # Git branch (distinguishes two terminals in the same repo / worktrees).
@@ -84,21 +95,78 @@ if [[ "$EVENT" == "Notification" ]]; then
   exec "$ROOT/Scripts/notify-notchpill.sh" "$PROJECT" "waiting${BRANCH:+ · $BRANCH}" "$TERM_NAME" "$TERM_BUNDLE" "claude-code" "waiting" "$MESSAGE" "$SESSION_ID"
 fi
 
-# Title = project name (the scannable distinguisher). The agent badge already
-# says "claude-code", so the subtitle just carries status + branch.
+TRANSCRIPT="$(json_field transcript_path)"
+TITLE="$PROJECT"
 if [[ "$EVENT" == "SubagentStop" ]]; then
-  TITLE="$PROJECT"
+  TRANSCRIPT="$(json_field agent_transcript_path)"
+  export NOTCHPILL_SUBAGENT_ID="$(json_field agent_id)"
+  TITLE="$(json_field agent_type)"
+  TITLE="${TITLE:-Claude subagent}"
   SUBTITLE="subagent finished${BRANCH:+ · $BRANCH}"
 else
-  TITLE="$PROJECT"
   SUBTITLE="finished${BRANCH:+ · $BRANCH}"
 fi
 
-# Title now carries the project name, so distinct projects never collide in the
-# title+subtitle dedup; keep a short window only to swallow a true double-fire.
-export NOTCHPILL_DEDUP_SECONDS="${NOTCHPILL_DEDUP_SECONDS:-3}"
+# The child dispatch and last assistant id must come from the child file.
+if [[ -r "$TRANSCRIPT" ]]; then
+  META="$(/usr/bin/python3 - "$TRANSCRIPT" "$EVENT" <<'PY'
+import json, sys
 
-# The session id matters on this path too: a finished ping retires its own
-# session's waiting peek, and only that one. The explicit kind and empty message
-# are placeholders that keep the positional arguments lined up.
+def records(data):
+    for line in data.splitlines():
+        try:
+            value = json.loads(line)
+            if isinstance(value, dict):
+                yield value
+        except ValueError:
+            continue
+
+with open(sys.argv[1], "rb") as transcript:
+    head = transcript.read(262144) if sys.argv[2] == "SubagentStop" else b""
+    transcript.seek(0, 2)
+    transcript.seek(max(0, transcript.tell() - 262144))
+    tail = transcript.read()
+def is_real_user_prompt(record):
+    if record.get("type") != "user" or record.get("isMeta"):
+        return False
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        blocks = [block for block in content if isinstance(block, dict)]
+        if not blocks:
+            return False
+        return any(block.get("type") != "tool_result" for block in blocks)
+    return False
+
+tail_records = list(reversed(list(records(tail))))
+current_turn = []
+for record in tail_records:
+    if is_real_user_prompt(record):
+        break
+    current_turn.append(record)
+
+final_uuid = next(
+    (record.get("uuid") or "" for record in current_turn
+     if record.get("type") == "assistant"
+     and ((record.get("message") or {}).get("stop_reason") or "").lower() != "tool_use"),
+    ""
+)
+print(final_uuid)
+for record in records(head):
+    if record.get("type") != "user":
+        continue
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = " ".join(block.get("text", "") for block in content if block.get("type") == "text")
+    if isinstance(content, str) and content.strip():
+        print(" ".join(content.split())[:140])
+        break
+PY
+)" || META=""
+  export NOTCHPILL_EVENT_ID="$(printf '%s\n' "$META" | sed -n '1p')"
+  TASK="$(printf '%s\n' "$META" | sed -n '2p')"
+  [[ -z "$TASK" ]] || TITLE="$TASK"
+fi
+
 exec "$ROOT/Scripts/notify-notchpill.sh" "$TITLE" "$SUBTITLE" "$TERM_NAME" "$TERM_BUNDLE" "claude-code" "finished" "" "$SESSION_ID"

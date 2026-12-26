@@ -296,22 +296,7 @@ struct AgentUsageReviewFixTests {
         #expect(grown.output == 10)
     }
 
-    /// Checking a peek against dedup before the turn filter has decided must
-    /// not record it: a dropped Claude turn would otherwise silence the host
-    /// app's own peek for the same turn.
-    @Test func probingDedupRecordsNothing() {
-        var dedup = DevReadyDedup()
-        let claude = DevReadyAlert(title: "bid-no-bid", subtitle: "finished · main",
-                                   source: "Cursor", agent: "claude-code",
-                                   bundleId: "com.todesktop.230313mzl4w4u92",
-                                   sessionId: "1573ad8b")
-        let cursor = DevReadyAlert(title: "Question for you", subtitle: "regenerate the memo?",
-                                   source: "Cursor", agent: "cursor",
-                                   bundleId: "com.todesktop.230313mzl4w4u92")
-        #expect(dedup.wouldSuppress(claude) == false)
-        #expect(dedup.shouldSuppress(cursor) == false)
-        #expect(dedup.shouldSuppress(claude) == true)
-    }
+
 }
 
 
