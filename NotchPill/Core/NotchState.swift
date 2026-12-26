@@ -123,6 +123,7 @@ final class NotchState: ObservableObject {
     private var resolveWorkItem: DispatchWorkItem?
     private var appSwitchRevertItem: DispatchWorkItem?
     private var collapseWorkItem: DispatchWorkItem?
+    private var devReadyEntranceWorkItem: DispatchWorkItem?
     private var devReadyExitWorkItem: DispatchWorkItem?
 
     // Pending inputs the resolver reads when it fires.
@@ -286,15 +287,17 @@ final class NotchState: ObservableObject {
     func enqueueDevReady(_ alerts: [DevReadyAlert]) {
         guard !alerts.isEmpty else { return }
         let wasEmpty = devReadyAlerts.isEmpty
+        let wasDismissing = isDismissingDevReady
         devReadyExitWorkItem?.cancel()
         departingDevReadyAlerts = []
         isDismissingDevReady = false
+        var visible = devReadyAlerts
+        var history = recentDevReadyAlerts
         for alert in alerts {
             if alert.kind == .finished, !Self.isTranscribedSpeech(alert) {
-                recentDevReadyAlerts.removeAll { $0.id == alert.id }
-                recentDevReadyAlerts.insert(Self.historyEntry(for: alert), at: 0)
-                recentDevReadyAlerts = Array(recentDevReadyAlerts.prefix(Self.notificationHistoryLimit))
-                persistNotificationHistory()
+                history.removeAll { $0.id == alert.id }
+                history.insert(Self.historyEntry(for: alert), at: 0)
+                history = Array(history.prefix(Self.notificationHistoryLimit))
             }
             // A finished ping means that session is no longer blocked, so it
             // supersedes that session's waiting peek. Without this, waiting peeks
@@ -302,23 +305,27 @@ final class NotchState: ObservableObject {
             // the answer buttons would sit there offering to type `y` into a
             // terminal that has already moved on.
             if alert.kind == .finished {
-                devReadyAlerts.removeAll { $0.kind == .waiting && $0.isSameSession(as: alert) }
+                visible.removeAll {
+                    $0.kind == .waiting && $0.isSameSession(as: alert)
+                        && ($0.createdAt ?? 0) <= (alert.createdAt ?? .infinity)
+                }
             }
-            if let index = devReadyAlerts.firstIndex(where: { $0.id == alert.id }) {
-                devReadyAlerts[index] = alert
+            if let index = visible.firstIndex(where: { $0.id == alert.id }) {
+                visible[index] = alert
             } else if let key = alert.completionGroupKey,
-                      let index = devReadyAlerts.firstIndex(where: { $0.completionGroupKey == key }) {
-                // Fold rather than stack. A session and its subagents each send
-                // their own finished signal, so one round of work arrived as a
-                // wall of near-identical peeks. Folding into the row already on
-                // screen keeps its id, so a dismissal or tap aimed at it still
-                // lands.
-                devReadyAlerts[index] = devReadyAlerts[index].folding(alert)
+                      let index = visible.firstIndex(where: { $0.completionGroupKey == key }) {
+                // Keep the same row and its actions for repeated work in one session.
+                visible[index] = visible[index].folding(alert)
             } else {
-                devReadyAlerts.append(alert)
+                visible.append(alert)
             }
         }
-        if wasEmpty, !devReadyAlerts.isEmpty { animateDevReadyIn() }
+        devReadyAlerts = visible
+        if history != recentDevReadyAlerts {
+            recentDevReadyAlerts = history
+            persistNotificationHistory()
+        }
+        if wasEmpty, !devReadyAlerts.isEmpty { animateDevReadyIn(reversing: wasDismissing) }
     }
 
     func clearRecentDevReady() {
@@ -373,12 +380,15 @@ final class NotchState: ObservableObject {
     /// `sessionId` when the hook supplies one, else `bundleId` + project title.
     func enqueueWaiting(_ alert: DevReadyAlert) {
         let wasEmpty = devReadyAlerts.isEmpty
+        let wasDismissing = isDismissingDevReady
         devReadyExitWorkItem?.cancel()
         departingDevReadyAlerts = []
         isDismissingDevReady = false
-        devReadyAlerts.removeAll { $0.kind == .waiting && $0.isSameSession(as: alert) }
-        devReadyAlerts.append(alert)
-        if wasEmpty { animateDevReadyIn() }
+        var visible = devReadyAlerts
+        visible.removeAll { $0.kind == .waiting && $0.isSameSession(as: alert) }
+        visible.append(alert)
+        devReadyAlerts = visible
+        if wasEmpty { animateDevReadyIn(reversing: wasDismissing) }
     }
 
     func removeDevReady(id: String) {
@@ -448,6 +458,7 @@ final class NotchState: ObservableObject {
     func beginDevReadyDismissal() {
         guard !devReadyAlerts.isEmpty else { return }
         devReadyExitWorkItem?.cancel()
+        devReadyEntranceWorkItem?.cancel()
         departingDevReadyAlerts = devReadyAlerts
         isDismissingDevReady = true
         let duration = Self.devReadyMotionDuration(for: devReadyAlerts)
@@ -465,17 +476,25 @@ final class NotchState: ObservableObject {
                                       execute: item)
     }
 
-    private func animateDevReadyIn() {
+    private func animateDevReadyIn(reversing: Bool) {
+        devReadyEntranceWorkItem?.cancel()
+        if reversing {
+            devReadyMotionDuration = Self.devReadyMotionDuration(for: devReadyAlerts)
+            devReadyPresentation = 1
+            return
+        }
         devReadyPresentation = 0
         // One display turn first: the attached notch geometry has to be in the
         // hierarchy before changing progress, or SwiftUI coalesces both states
         // into a single full-sized notification.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard let self, !self.devReadyAlerts.isEmpty else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.devReadyAlerts.isEmpty, !self.isDismissingDevReady else { return }
             let duration = Self.devReadyMotionDuration(for: self.devReadyAlerts)
             self.devReadyMotionDuration = duration
             self.devReadyPresentation = 1
         }
+        devReadyEntranceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: item)
     }
 
     /// How long the peek should take to open or close.

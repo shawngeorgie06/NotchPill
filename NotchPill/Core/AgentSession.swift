@@ -68,26 +68,51 @@ struct AgentSession: Equatable, Identifiable {
     /// the card. Only a definite `false` retires a row early.
     var isAlive: Bool?
 
-    /// How the agent is named on the row. The raw values are wire identifiers,
-    /// not labels: "claude-code" reads like a package name.
-    ///
-    /// Most specific answer wins. A running sub-agent is the most specific —
-    /// "which agent is this?" means the persona doing the work. Failing that,
-    /// a human session title says what the work is *about*, which beats the
-    /// vendor: three sessions in one repo used to be three rows all reading
-    /// "Claude". Cursor names untitled composers "Attach session 1e82e7"; that
-    /// is an id, not a name, so it loses to the task, then the vendor. The
-    /// project stays context, not a name — two Cursor tiles both reading
-    /// "NotchPill" would hide the vendor without identifying the work.
+    /// List the work first, with the agent as a fallback when it has no name.
     var displayName: String {
-        if let subagent, !subagent.isEmpty { return prettify(subagent) }
         if let sessionTitle, Self.isHumanTitle(sessionTitle) {
-            return sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            return SecretRedactor.redact(sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        if let task = Self.summarize(task, limit: 36) {
-            return task
+        if let task, Self.isHumanTitle(task), let summary = Self.summarize(task, limit: 36) {
+            return summary
         }
+        if let subagent, Self.isHumanTitle(subagent) { return prettify(subagent) }
         return agentName
+    }
+
+    nonisolated static func isTransportLabel(_ raw: String) -> Bool {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folded = (value.removingPercentEncoding ?? value).lowercased()
+        return folded.hasPrefix("thread:delegated-task:")
+            || folded.hasPrefix("delegate-task")
+            || isDelegateTaskTransport(folded)
+            || folded.hasPrefix("mcp:launch:")
+            || folded.hasPrefix("command:mcp:")
+            || folded.hasPrefix("[t3 code:")
+            || folded.hasPrefix("the following is the codex agent history")
+            || folded.hasPrefix("mcp__")
+            || folded.range(of: #"^t3-[0-9a-f]{6,}-[0-9a-f]{6,}$"#, options: .regularExpression) != nil
+    }
+
+    /// Rejects bare `"Delegate Task"` and prettified transport ids like
+    /// `"Delegate Task 9bb23573"`, while allowing real English titles such as
+    /// `"Delegate task routing to cheaper models"`.
+    private nonisolated static func isDelegateTaskTransport(_ folded: String) -> Bool {
+        guard folded == "delegate task"
+            || folded.hasPrefix("delegate task ")
+            || folded.hasPrefix("delegate task:") else { return false }
+        let rest = folded.dropFirst("delegate task".count)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":-_")))
+        if rest.isEmpty { return true }
+        if rest.hasPrefix("command:mcp:") || rest.hasPrefix("thread:") || rest.hasPrefix("mcp:") {
+            return true
+        }
+        let separators = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let tokens = rest.components(separatedBy: separators).filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return true }
+        return tokens.allSatisfy { token in
+            token.allSatisfy(\.isHexDigit) && (token.count >= 4 || token.allSatisfy(\.isNumber))
+        }
     }
 
     /// A title the user would recognise as the work, not as an id the host
@@ -95,7 +120,7 @@ struct AgentSession: Equatable, Identifiable {
     /// is worse than falling back to the task or the vendor.
     nonisolated static func isHumanTitle(_ raw: String) -> Bool {
         let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard title.count >= 2 else { return false }
+        guard title.count >= 2, !isTransportLabel(title) else { return false }
 
         let folded = title.lowercased()
         if folded.contains("attach session") { return false }
@@ -160,7 +185,7 @@ struct AgentSession: Equatable, Identifiable {
         case .codex: return "Codex"
         case .cursor: return "Cursor"
         case .openCode: return "OpenCode"
-        case nil: return agent.isEmpty ? "Agent" : agent
+        case nil: return agent.isEmpty || Self.isTransportLabel(agent) ? "Agent" : agent
         }
     }
 
@@ -172,10 +197,12 @@ struct AgentSession: Equatable, Identifiable {
         let cleanedProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
         let generatedWorkspaceNames = ["w", "tmp", "work"]
         if !cleanedProject.isEmpty,
-           !generatedWorkspaceNames.contains(cleanedProject.lowercased()) {
+           !generatedWorkspaceNames.contains(cleanedProject.lowercased()),
+           !Self.isTransportLabel(cleanedProject) {
             return cleanedProject
         }
-        return task?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let task, Self.isHumanTitle(task) else { return nil }
+        return task.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Raw model id the session is running, as its transcript reported it —
@@ -693,6 +720,8 @@ struct AgentSession: Equatable, Identifiable {
                 // A transcript written after the completion means the agent has
                 // started another turn; it is more current than the old event.
                 if existing.lastActivity <= session.lastActivity { byID[session.id] = session }
+            } else if let index = extras.firstIndex(where: { $0.id == session.id }) {
+                if extras[index].lastActivity < session.lastActivity { extras[index] = session }
             } else {
                 extras.append(session)
             }
@@ -736,10 +765,10 @@ struct AgentSession: Equatable, Identifiable {
         case nil: agent = alert.agent ?? "agent"
         }
         return AgentSession(
-            id: alert.sessionId ?? "alert-\(alert.id)", agent: agent,
+            id: alert.subagentId ?? alert.sessionId ?? "alert-\(alert.id)", agent: agent,
             project: alert.displayTitle, state: state, lastActivity: date,
             locatorId: alert.sessionId, directory: nil, subagent: nil,
-            task: summarize(alert.agentMessage ?? alert.message))
+            task: nil, sessionTitle: alert.displayTitle)
     }
 }
 

@@ -36,7 +36,9 @@ final class DevReadyProvider {
         ) { [weak self] notification in
             guard let self, self.isCurrent(run),
                   let alert = DevReadyAlert.parse(userInfo: notification.userInfo ?? [:]) else { return }
-            self.onDevReady?(Self.demotingStaleWaiting(alert))
+            if let value = Self.alertForDelivery(alert) {
+                self.onDevReady?(value)
+            }
         }
 
         let directory = signalDirectory
@@ -59,6 +61,12 @@ final class DevReadyProvider {
         var demoted = alert
         demoted.kind = .finished
         return demoted
+    }
+
+    nonisolated static func alertForDelivery(_ alert: DevReadyAlert, now: Date = Date()) -> DevReadyAlert? {
+        let delivery = demotingStaleWaiting(alert, now: now)
+        if alert.isT3MCPApproval, delivery.kind != alert.kind { return nil }
+        return delivery
     }
 
     func stop() {
@@ -145,15 +153,19 @@ final class DevReadyProvider {
             options: [.skipsHiddenFiles]
         ) else { return }
 
-        for url in files where url.pathExtension.lowercased() == "json" {
-            defer { try? FileManager.default.removeItem(at: url) }
-            guard let data = try? Data(contentsOf: url),
-                  let alert = DevReadyAlert.parse(from: data) else { continue }
-            let value = Self.demotingStaleWaiting(alert)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.isCurrent(generation) else { return }
-                self.onDevReady?(value)
+        let batch = files.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { url -> DevReadyAlert? in
+                guard url.pathExtension.lowercased() == "json" else { return nil }
+                defer { try? FileManager.default.removeItem(at: url) }
+                guard let data = try? Data(contentsOf: url),
+                      let alert = DevReadyAlert.parse(from: data) else { return nil }
+                return Self.alertForDelivery(alert)
             }
+            .sorted { ($0.createdAt ?? 0) < ($1.createdAt ?? 0) }
+        guard !batch.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            for alert in batch { self.onDevReady?(alert) }
         }
     }
 

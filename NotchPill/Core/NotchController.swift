@@ -76,6 +76,7 @@ final class NotchController {
     private var peekHold = PeekHold()
     private var devReadyCoalesceItem: DispatchWorkItem?
     private var pendingDevReadyAlerts: [DevReadyAlert] = []
+    private var pendingT3ApprovalChecks: [String: DevReadyAlert] = [:]
     private var devReadyDedup = DevReadyDedup()
     /// One nudge about peeks that timed out without you touching them.
     private var followUps = FollowUpReminder()
@@ -1595,7 +1596,141 @@ final class NotchController {
                                                       maxLines: maxLines))
     }
 
-    func presentDevReady(_ alert: DevReadyAlert, origin: String = "?") {
+    static let t3ApprovalPollInterval: TimeInterval = 0.4
+    static let t3ApprovalMaxAttempts = 20
+
+    func presentDevReady(_ incoming: DevReadyAlert, origin: String = "?") {
+        guard AppSettings.shared.showDevReadyPings,
+              !devReadyDedup.shouldSuppress(incoming, origin: origin) else { return }
+        let lookupID = incoming.subagentId ?? incoming.sessionId
+        let initialResolve = T3ThreadMetadata.resolveState(sessionID: lookupID, agent: incoming.knownAgent)
+        let metadata: T3ThreadMetadata?
+        if case .found(let resolved) = initialResolve {
+            metadata = resolved
+        } else {
+            metadata = nil
+        }
+        let alert = incoming.named(using: metadata)
+        if alert.kind == .finished {
+            cancelPendingT3Approvals(for: alert)
+        }
+        if incoming.isT3MCPApproval {
+            cancelPendingT3Approvals(for: alert)
+            pendingT3ApprovalChecks[alert.id] = alert
+            checkT3Approval(incoming, initialMetadata: metadata, origin: origin)
+            return
+        }
+        showDevReady(alert, origin: origin)
+    }
+
+    private func cancelPendingT3Approvals(for newer: DevReadyAlert) {
+        for (id, pending) in pendingT3ApprovalChecks where pending.isSameSession(as: newer) {
+            if newer.kind == .finished, let pendingTime = pending.createdAt,
+               let newerTime = newer.createdAt, newerTime < pendingTime {
+                continue
+            }
+            pendingT3ApprovalChecks.removeValue(forKey: id)
+        }
+    }
+
+    private func checkT3Approval(_ incoming: DevReadyAlert, initialMetadata: T3ThreadMetadata?, origin: String) {
+        let startedAt = Date()
+        let lookupID = incoming.subagentId ?? incoming.sessionId
+        var resolvedMetadata = initialMetadata
+        Self.pollT3Approval(
+            attempts: Self.t3ApprovalMaxAttempts,
+            interval: Self.t3ApprovalPollInterval,
+            isCancelled: { [weak self] in
+                guard let self else { return true }
+                return self.pendingT3ApprovalChecks[incoming.id] == nil
+            },
+            check: {
+                if resolvedMetadata == nil {
+                    guard let lookupID, !lookupID.isEmpty else { return .unavailable }
+                    switch T3ThreadMetadata.resolveState(sessionID: lookupID, agent: incoming.knownAgent) {
+                    case .found(let meta):
+                        resolvedMetadata = meta
+                    case .notFound:
+                        return .absent
+                    case .unavailable:
+                        return .unavailable
+                    }
+                }
+                guard let meta = resolvedMetadata else { return .absent }
+                return meta.mcpApprovalState(turnID: incoming.turnId, receivedAt: incoming.createdAt)
+            },
+            onShow: { [weak self] watchForResolution in
+                guard let self else { return }
+                self.pendingT3ApprovalChecks.removeValue(forKey: incoming.id)
+                let alert = incoming.named(using: resolvedMetadata)
+                if !watchForResolution {
+                    LogStore.log("peek", "T3 MCP approval store unavailable; showing fallback tool=\(alert.toolName ?? "-") session=\(alert.sessionId?.prefix(8) ?? "-")", level: .warn)
+                }
+                self.showDevReady(alert, origin: origin)
+                if watchForResolution, let meta = resolvedMetadata {
+                    self.watchT3Approval(alert, metadata: meta)
+                }
+            },
+            onDrop: { [weak self] reason in
+                guard let self else { return }
+                self.pendingT3ApprovalChecks.removeValue(forKey: incoming.id)
+                let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+                LogStore.log("peek", "suppressed T3 MCP approval (\(reason) after \(elapsed)s) tool=\(incoming.toolName ?? "-") session=\(incoming.sessionId?.prefix(8) ?? "-")")
+                if reason == "timeout" {
+                    // Release the dedup slot if T3 never projected the row in time,
+                    // so a later replay for a slow real approval is not swallowed.
+                    self.devReadyDedup.forget(id: incoming.id)
+                }
+            }
+        )
+    }
+
+    /// Polls T3's local runtime-request projection for a real pending MCP approval.
+    /// Fails open when storage is unavailable, and waits through the full window
+    /// before treating an absent or prior-resolved row as auto-approved (so a
+    /// quick second approval in the same turn isn't dropped by the first's row).
+    @MainActor
+    static func pollT3Approval(
+        attempts: Int,
+        interval: TimeInterval,
+        isCancelled: @escaping () -> Bool,
+        check: @escaping () -> T3ThreadMetadata.MCPApprovalState,
+        onShow: @escaping (_ watchForResolution: Bool) -> Void,
+        onDrop: @escaping (_ reason: String) -> Void
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) {
+            guard !isCancelled() else { return }
+            switch check() {
+            case .pending:
+                onShow(true)
+            case .unavailable:
+                onShow(false)
+            case .absent, .resolved:
+                if attempts > 1 {
+                    pollT3Approval(attempts: attempts - 1, interval: interval,
+                                   isCancelled: isCancelled, check: check,
+                                   onShow: onShow, onDrop: onDrop)
+                } else {
+                    onDrop("timeout")
+                }
+            }
+        }
+    }
+
+    private func watchT3Approval(_ alert: DevReadyAlert, metadata: T3ThreadMetadata) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.state.devReadyAlerts.contains(where: { $0.id == alert.id }) else { return }
+            switch metadata.mcpApprovalState(turnID: alert.turnId, receivedAt: alert.createdAt) {
+            case .resolved, .absent:
+                self.agentSessions.noteWaiting(sessionId: alert.sessionId, waiting: false)
+                self.dismissPeek(id: alert.id)
+            case .pending, .unavailable:
+                self.watchT3Approval(alert, metadata: metadata)
+            }
+        }
+    }
+
+    private func showDevReady(_ alert: DevReadyAlert, origin: String) {
         guard AppSettings.shared.showDevReadyPings else {
             LogStore.log("peek", "suppressed (peeks are switched off) from=\(origin)", level: .warn)
             return
@@ -1608,6 +1743,15 @@ final class NotchController {
             noteUnattended(alert)
             return
         }
+        if let createdAt = alert.createdAt,
+           state.devReadyAlerts.contains(where: {
+               $0.kind == .waiting && $0.isSameSession(as: alert)
+                   && ($0.createdAt ?? 0) > createdAt
+           }) { return }
+        if origin == "cursordb", alert.kind == .waiting,
+           state.devReadyAlerts.contains(where: { $0.kind == .waiting && $0.isSameSession(as: alert) }) {
+            return
+        }
         Self.logPeek(alert, origin: origin)
         // Branding, not content: which agent it claims to be and whether we
         // recognised it is what every mislabelled-peek report has turned on.
@@ -1617,10 +1761,10 @@ final class NotchController {
         // A pending prompt is never written to a transcript, so the sessions
         // list cannot see "waiting" on its own for the terminal agents. The
         // peek is the only carrier of that fact.
-        agentSessions.noteWaiting(sessionId: alert.sessionId, waiting: alert.kind == .waiting)
+        if alert.subagentId == nil || alert.subagentId == alert.sessionId {
+            agentSessions.noteWaiting(sessionId: alert.sessionId, waiting: alert.kind == .waiting)
+        }
 
-        // Waiting alerts still bypass finished-event dedup and batching, because
-        // each prompt is distinct. They now receive their own short timer below.
         if alert.kind == .waiting {
             for (token, held) in heldFinishes where held.alert.isSameSession(as: alert) {
                 heldFinishes[token]?.stale = true
@@ -1634,7 +1778,11 @@ final class NotchController {
                 LogStore.log("peek", "dropped queued finish (session asked again) "
                     + "session=\(alert.sessionId?.prefix(8) ?? "-")")
             }
-            state.enqueueWaiting(alert)   // replace-per-session, no fingerprint dedup
+            for earlier in state.devReadyAlerts
+                where earlier.kind == .waiting && earlier.isSameSession(as: alert) {
+                waitingDismissItems.removeValue(forKey: earlier.id)?.cancel()
+            }
+            state.enqueueWaiting(alert)
             enrichAgentMessage(for: alert)
             scheduleWaitingDismiss(for: alert)
             // A peek nobody asked for must not take the keyboard.
@@ -1652,10 +1800,6 @@ final class NotchController {
         let minimum = AppSettings.shared.minimumTurnSeconds
         if minimum > 0, let sessionId = alert.sessionId, !sessionId.isEmpty,
            alert.knownAgent == .claudeCode || alert.knownAgent == .codex {
-            // Checked now but recorded only if the peek survives: a turn the
-            // filter drops must not, through dedup, also silence the host
-            // app's own peek for it.
-            if devReadyDedup.wouldSuppress(alert) { return }
             let finishedAt = alert.date
             let hold = UUID()
             heldFinishes[hold] = (alert, false)
@@ -1685,13 +1829,11 @@ final class NotchController {
                         }
                         return
                     }
-                    if self.devReadyDedup.shouldSuppress(alert) { return }
                     self.queueFinished(alert)
                 }
             }
             return
         }
-        if devReadyDedup.shouldSuppress(alert) { return }
         queueFinished(alert)
     }
 
@@ -1708,7 +1850,7 @@ final class NotchController {
     private func queueFinished(_ alert: DevReadyAlert) {
         lastFinishedAlert = alert
         pendingDevReadyAlerts.append(alert)
-        devReadyCoalesceItem?.cancel()
+        guard devReadyCoalesceItem == nil else { return }
         let item = DispatchWorkItem { [weak self] in self?.flushDevReadyBatch() }
         devReadyCoalesceItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
@@ -1719,6 +1861,12 @@ final class NotchController {
         guard !pendingDevReadyAlerts.isEmpty else { return }
         let batch = pendingDevReadyAlerts
         pendingDevReadyAlerts = []
+        for waiting in state.devReadyAlerts where waiting.kind == .waiting
+            && batch.contains(where: {
+                $0.isSameSession(as: waiting) && (waiting.createdAt ?? 0) <= ($0.createdAt ?? .infinity)
+            }) {
+            waitingDismissItems.removeValue(forKey: waiting.id)?.cancel()
+        }
         state.enqueueDevReady(batch)
         // Hook signals carry no transcript text; fill it in behind the peek so
         // the reply composer has something to show.
@@ -1791,11 +1939,9 @@ final class NotchController {
             // the reminder would be stating something false.
             if item.kind == .waiting,
                !state.agentSessions.contains(where: \.isWaiting) { continue }
-            var reminder = original
-            reminder.id = FollowUpReminder.reminderId(for: original.id)
-            reminder.title = FollowUpReminder.title(for: item.kind)
+            let reminder = FollowUpReminder.makeReminder(from: original)
             LogStore.log("peek", "follow-up reminder for \(original.id)")
-            presentDevReady(reminder)
+            presentDevReady(reminder, origin: "followup")
         }
         if followUps.pending.isEmpty {
             followUpTimer?.invalidate()
@@ -2258,65 +2404,120 @@ final class NotchController {
     }
 }
 
-/// Short suppression window for repeated "finished" pings, keyed on
-/// `title|subtitle|sessionId`. Extracted from `NotchController` so the routing
-/// rule is unit-testable without an NSWindow.
-///
-/// The session id is part of the key because `title|subtitle` is project|branch:
-/// two agent sessions working the same branch produce byte-identical
-/// fingerprints, so one finishing would suppress the other's ping — and a
-/// suppressed ping never reaches `enqueueDevReady` to retire that session's
-/// waiting peek, leaving live answer buttons on a question that is already
-/// answered.
-///
-/// `.waiting` alerts are deliberately exempt entirely. Their fingerprint is
-/// identical for *every* question a session asks — a second permission prompt 5s
-/// after the first would be dropped and the agent would hang with nothing on
-/// screen.
+/// A delivery id catches replay on either transport. A producer's event id
+/// catches independent deliveries of the same turn or approval.
 struct DevReadyDedup {
-    var interval: TimeInterval = 12
-    private var recent: [(String, Date)] = []
-
-    /// How close together two peeks from the *same host app* must be to count as
-    /// one turn. Short: this only has to span a hook and the process it wrapped,
-    /// which is well under a second in practice.
-    var hostWindow: TimeInterval = 5
-    private var recentHosts: [((host: String, agent: String), Date)] = []
-
-    /// The same answer as `shouldSuppress`, without recording the alert.
-    func wouldSuppress(_ alert: DevReadyAlert, now: Date = Date()) -> Bool {
-        var probe = self
-        return probe.shouldSuppress(alert, now: now)
+    private struct Delivery {
+        var alert: DevReadyAlert
+        var origin: String
+        var receivedAt: Date
+        var turnGroup: Int
+        var matchedBackend = false
+        var matchedObserver = false
     }
 
-    mutating func shouldSuppress(_ alert: DevReadyAlert, now: Date = Date()) -> Bool {
-        guard alert.kind == .finished else { return false }
-        let fingerprint = "\(alert.title)|\(alert.subtitle ?? "")|\(alert.sessionId ?? "")"
-        recent.removeAll { now.timeIntervalSince($0.1) > interval }
-        if recent.contains(where: { $0.0 == fingerprint }) { return true }
-        recent.append((fingerprint, now))
+    private var recent: [Delivery] = []
+    private var nextTurnGroup = 1
+    private let replayWindow: TimeInterval = 600
+    private let observerWindow: TimeInterval = 10
+    private let cursorBackendWindow: TimeInterval = 5
 
-        // One turn in one app is one peek, even when two agents report it.
-        //
-        // Cursor can run Claude Code as its backend, reusing its own composer id
-        // as the Claude session id. Both report honestly and neither is wrong:
-        // Cursor's hook peeks as Cursor, and the `claude` process it spawned
-        // fires its own Stop hook, which correctly names Cursor as the host app.
-        // The result was two peeks a second apart for one turn, reading as a
-        // Claude session the user never started. Their titles differ ("Question
-        // for you" vs the project), so only the host app relates them.
-        //
-        // The first peek wins because it is the more specific one — the actual
-        // question beats a generic "finished".
-        //
-        // Only a *different* agent collapses. Two Claude Code sessions in one
-        // terminal finishing together are two real turns, and suppressing one
-        // would undo the whole point of keying peeks on the session id.
-        guard let host = alert.bundleId, !host.isEmpty else { return false }
-        let agent = (alert.agent ?? alert.source ?? "").lowercased()
-        recentHosts.removeAll { now.timeIntervalSince($0.1) > hostWindow }
-        if recentHosts.contains(where: { $0.0.host == host && $0.0.agent != agent }) { return true }
-        recentHosts.append(((host, agent), now))
+    mutating func forget(id: String) {
+        recent.removeAll { $0.alert.id == id }
+    }
+
+    mutating func shouldSuppress(_ alert: DevReadyAlert, origin: String = "?",
+                                 now: Date = Date()) -> Bool {
+        recent.removeAll { now.timeIntervalSince($0.receivedAt) > replayWindow }
+        let agent = Self.agentKey(alert)
+        let isReminder = FollowUpReminder.isReminder(id: alert.id)
+        if recent.contains(where: { previous in
+            let other = previous.alert
+            if other.id == alert.id { return true }
+            guard FollowUpReminder.isReminder(id: other.id) == isReminder else { return false }
+            guard other.kind == alert.kind, Self.agentKey(other) == agent,
+                  other.sessionId == alert.sessionId, other.subagentId == alert.subagentId else {
+                return false
+            }
+            if let request = alert.requestId, request == other.requestId { return true }
+            if let event = alert.eventId, event == other.eventId { return true }
+            // Older anonymous senders only have presentation fields.
+            return alert.kind == .finished && alert.sessionId == nil && alert.eventId == nil
+                && other.eventId == nil && alert.title == other.title && alert.subtitle == other.subtitle
+                && alert.bundleId == other.bundleId && now.timeIntervalSince(previous.receivedAt) <= 3
+        }) { return true }
+
+        // Correlate one Cursor turn when Cursor's own hook and its spawned Claude
+        // Code backend both fire for the same turn. Their event ids live in
+        // different namespaces (Cursor generation id vs Claude message uuid), and
+        // both arrive as signals (or cursordb + signal). Distinct non-nil sessions
+        // and distinct subagents stay separate.
+        let cursorHost = "com.todesktop.230313mzl4w4u92"
+        if alert.kind == .finished, !isReminder, alert.bundleId == cursorHost,
+           let index = recent.lastIndex(where: { previous in
+               let other = previous.alert
+               guard !previous.matchedBackend,
+                     !FollowUpReminder.isReminder(id: other.id),
+                     other.kind == .finished,
+                     other.bundleId == cursorHost,
+                     other.subagentId == alert.subagentId,
+                     now.timeIntervalSince(previous.receivedAt) <= cursorBackendWindow else {
+                   return false
+               }
+               let distinctAgents = Self.agentKey(other) != agent
+               let involvesCursor = other.knownAgent == .cursor || alert.knownAgent == .cursor
+               guard distinctAgents && involvesCursor else { return false }
+               if let mine = alert.sessionId, let theirs = other.sessionId {
+                   return mine == theirs
+               }
+               return true
+           }) {
+            let group = recent[index].turnGroup
+            let observerMatched = recent[index].matchedObserver
+            for i in recent.indices where recent[i].turnGroup == group {
+                recent[i].matchedBackend = true
+            }
+            recent.append(Delivery(alert: alert, origin: origin, receivedAt: now,
+                                   turnGroup: group, matchedBackend: true,
+                                   matchedObserver: observerMatched))
+            return true
+        }
+
+        // An older hook or the Cursor database may not know the turn id.
+        // Match a signal to one observation of the same session. A title,
+        // terminal or time window alone cannot identify a turn.
+        if alert.kind == .finished, !isReminder, let session = alert.sessionId,
+           let index = recent.lastIndex(where: { previous in
+               let other = previous.alert
+               guard !previous.matchedObserver,
+                     !FollowUpReminder.isReminder(id: other.id),
+                     other.kind == .finished, other.sessionId == session,
+                     other.subagentId == alert.subagentId,
+                     now.timeIntervalSince(previous.receivedAt) <= observerWindow,
+                     alert.eventId == nil || other.eventId == nil else { return false }
+               let observerPair = (origin == "signal" && ["transcript", "cursordb"].contains(previous.origin))
+                   || (previous.origin == "signal" && ["transcript", "cursordb"].contains(origin))
+               let sameAgent = Self.agentKey(other) == agent
+               return observerPair && sameAgent
+           }) {
+            let group = recent[index].turnGroup
+            let backendMatched = recent[index].matchedBackend
+            for i in recent.indices where recent[i].turnGroup == group {
+                recent[i].matchedObserver = true
+            }
+            recent.append(Delivery(alert: alert, origin: origin, receivedAt: now,
+                                   turnGroup: group, matchedBackend: backendMatched,
+                                   matchedObserver: true))
+            return true
+        }
+
+        let group = nextTurnGroup
+        nextTurnGroup += 1
+        recent.append(Delivery(alert: alert, origin: origin, receivedAt: now, turnGroup: group))
         return false
+    }
+
+    private static func agentKey(_ alert: DevReadyAlert) -> String {
+        alert.knownAgent.map(String.init(describing:)) ?? (alert.agent ?? alert.source ?? "").lowercased()
     }
 }

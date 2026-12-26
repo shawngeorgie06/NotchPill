@@ -57,9 +57,8 @@ actor AgentSessionScanner {
         found.append(contentsOf: openCodeSessions(now: now))
         // Keyed by path and otherwise unbounded: a long session would
         // accumulate an entry for every transcript that ever went live.
-        let live = Set(found.map(\.id))
-        taskCache = taskCache.filter { live.contains(URL(fileURLWithPath: $0.key)
-            .deletingPathExtension().lastPathComponent) }
+        let paths = Set(activeFiles?.map(\.path) ?? [])
+        taskCache = taskCache.filter { paths.contains($0.key) }
         // Aged out here rather than at render time, so an emptied card can take
         // itself off the row — and so the task cache above is pruned against
         // what actually got scanned, not what survives.
@@ -130,15 +129,16 @@ actor AgentSessionScanner {
                 ledger.drop("codex-approval-reviewer")
                 return nil
             }
-            // An SDK-driven run is not a session the user can tab to.
-            if !isCodex, !claudeIsInteractive(url) {
+            let providerID = isCodex ? (firstValue(in: url, key: "id") ?? sessionId) : sessionId
+            let metadata = T3ThreadMetadata.resolve(sessionID: providerID, agent: isCodex ? .codex : .claudeCode)
+            // Other SDK-driven runs have no session the user can tab to.
+            if !isCodex, metadata == nil, !claudeIsInteractive(url) {
                 ledger.drop("sdk-run")
                 return nil
             }
             ledger.keep()
-            // Ask the transcript what it is. Codex has no sidechains, so it is
-            // not read for one; the path check remains only as a fallback for
-            // a file whose records could not be parsed at all.
+            // Claude records sidechains in a separate file under the parent.
+            // Codex native children identify themselves in session metadata.
             let identity = isCodex ? SidechainIdentity() : sidechainIdentity(for: url)
             let pathAgentId = Self.subagentId(from: url)
             let isSubagent = identity.isSidechain || (!isCodex && pathAgentId != nil)
@@ -146,9 +146,10 @@ actor AgentSessionScanner {
             // The parent is still the only place a dispatch *description*
             // exists, so it stays worth one lookup.
             let info = sidechain.flatMap { subagentInfo(for: $0, sidechain: url) }
+            let codexChild = isCodex ? text(ofHead: url).flatMap(Self.codexSubagent(in:)) : nil
             let modelInfo = currentModel(in: url, isCodex: isCodex)
             return AgentSession(
-                id: sessionId,
+                id: providerID,
                 agent: isCodex ? "codex" : "claude-code",
                 project: project,
                 // A prompt answered in the terminal clears nothing, so the flag
@@ -156,8 +157,8 @@ actor AgentSessionScanner {
                 // it was recorded is better evidence than the timeout.
                 state: AgentSession.state(
                     lastWrite: mod,
-                    blocked: blockedSessions[sessionId].map { mod <= $0 } ?? false,
-                    blockedSince: blockedSessions[sessionId],
+                    blocked: blockedSessions[providerID].map { mod <= $0 } ?? false,
+                    blockedSince: blockedSessions[providerID],
                     now: now),
                 lastActivity: mod,
                 // A sub-agent has no window of its own; tabbing to one means
@@ -165,12 +166,12 @@ actor AgentSessionScanner {
                 // that session outright, so the path is only the fallback.
                 locatorId: isSubagent
                     ? (identity.parentSessionId ?? parentSessionId(of: url))
-                    : sessionId,
+                    : codexChild?.parentID ?? providerID,
                 directory: workingDirectory(for: url, isCodex: isCodex),
                 // `attributionAgent` comes from the sub-agent's own transcript
                 // and is always there; the parent lookup only still matters
                 // for a transcript written before that field existed.
-                subagent: identity.agentType ?? info?.type,
+                subagent: codexChild?.name ?? identity.agentType ?? info?.type,
                 // A sidechain has no `last-prompt` record, so without the
                 // parent's description a sub-agent row had no task line at all
                 // — and two Explores looked identical. The dispatch prompt in
@@ -180,13 +181,10 @@ actor AgentSessionScanner {
                     info?.task
                         ?? (isSubagent ? sidechainPrompt(in: url) : nil)
                         ?? currentTask(in: url, isCodex: isCodex)),
-                // Keyed on the session the *user* is in, so a sub-agent inherits
-                // the pane its orchestrator occupies — which is the only pane
-                // either of them has. A sub-agent keeps its own name, though:
-                // "Code Reviewer" says more than the session's title.
-                sessionTitle: isSubagent
-                    ? nil
-                    : cmux.pane(forSession: sessionId)?.title,
+                // A task title is specific to this thread. The pane of a
+                // Claude sidechain still belongs to its parent.
+                sessionTitle: metadata?.title
+                    ?? (isSubagent ? nil : cmux.pane(forSession: sessionId)?.title),
                 hostPaneId: cmux.pane(
                     forSession: isSubagent
                         ? (identity.parentSessionId ?? parentSessionId(of: url) ?? sessionId)
@@ -343,6 +341,22 @@ actor AgentSessionScanner {
         return identity
     }
 
+    /// Codex records a native child's nickname and role in session metadata.
+    /// T3 app-owned delegates have an ordinary provider session instead.
+    nonisolated static func codexSubagent(in text: String) -> (parentID: String, name: String?)? {
+        guard let first = text.split(separator: "\n").first,
+              let row = try? JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any],
+              row["type"] as? String == "session_meta",
+              let payload = row["payload"] as? [String: Any],
+              let source = payload["source"] as? [String: Any],
+              let subagent = source["subagent"] as? [String: Any],
+              let spawn = subagent["thread_spawn"] as? [String: Any],
+              let parentID = spawn["parent_thread_id"] as? String else { return nil }
+        let name = [spawn["agent_nickname"], spawn["agent_role"]]
+            .compactMap { $0 as? String }.first(where: AgentSession.isHumanTitle)
+        return (parentID, name)
+    }
+
     /// The prompt a sub-agent was dispatched with.
     ///
     /// A sidechain has no `last-prompt` record, and the parent's `description`
@@ -351,7 +365,10 @@ actor AgentSessionScanner {
     /// megabytes it usually is not. The dispatch prompt is the first thing in
     /// the sub-agent's own file and says what it was sent to do.
     private func sidechainPrompt(in url: URL) -> String? {
-        guard let text = text(ofHead: url) else { return nil }
+        text(ofHead: url).flatMap(Self.sidechainPrompt(in:))
+    }
+
+    nonisolated static func sidechainPrompt(in text: String) -> String? {
         for line in text.split(separator: "\n") {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   obj["type"] as? String == "user",
@@ -548,7 +565,7 @@ actor AgentSessionScanner {
                 sawApprovalHandoff = true
                 continue
             }
-            return message
+            if !AgentSession.isTransportLabel(message) { return message }
         }
         // A reviewer session has no user-authored request in its own transcript.
         // Give its row truthful, stable language instead of exposing the internal

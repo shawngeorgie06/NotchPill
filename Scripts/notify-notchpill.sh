@@ -4,8 +4,7 @@
 # Usage:
 #   notify-notchpill.sh "Title" ["Subtitle"] ["Source"] ["bundle.id"] ["Agent"] ["kind"] ["Message"] ["session-id"] ["answers"] ["delivery"]
 #
-#   kind       - "finished" (default) or "waiting". "waiting" bypasses the
-#                finished-dedup window so a prompt is never swallowed.
+#   kind       - "finished" (default) or "waiting".
 #   Message    - free-text body (e.g. the question an agent is asking).
 #   session-id - the agent's own session identifier. NotchPill keeps one waiting
 #                peek per session; without this it falls back to bundle id +
@@ -20,10 +19,7 @@
 #                (a GUI app, or a prompt whose keys we don't know).
 
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# shellcheck source=notchpill-dedup.sh
-source "$ROOT/Scripts/notchpill-dedup.sh"
+umask 077
 
 TITLE="${1:-Ready}"
 SUBTITLE="${2:-}"
@@ -56,11 +52,7 @@ case "$AGENT_LOWER:$TITLE" in
     ;;
 esac
 
-if [ "$KIND" != "waiting" ] && notchpill_should_skip_notify "$TITLE" "$SUBTITLE" "$SESSION_ID"; then
-  exit 0
-fi
-
-ALERT_ID="$(python3 - <<'PY'
+ALERT_ID="$(/usr/bin/python3 - <<'PY'
 import uuid
 print(uuid.uuid4())
 PY
@@ -69,22 +61,12 @@ PY
 SIGNAL_DIR="${HOME}/.notchpill/signals"
 mkdir -p "${SIGNAL_DIR}"
 
-# Unix epoch seconds. NotchPill uses this to demote a stale "waiting" signal to
-# "finished" — a signal queued to disk while the app was closed can be hours old,
-# and its answer buttons would type into a terminal that has long moved on.
-# Signals always go through the durable queue, even while the app is running.
-# Distributed notifications are fast but can be dropped across process/launch
-# boundaries; a waiting approval must not disappear just because the app was
-# relaunched or its observer was briefly unavailable. The app polls this queue
-# every 0.35 seconds, so the small latency buys a dependable handoff.
-CREATED_AT="$(date +%s)"
-
-FILE="${SIGNAL_DIR}/dev-ready-$(date +%s%N).json"
-python3 - "${TITLE}" "${SUBTITLE}" "${SOURCE}" "${BUNDLE_ID}" "${AGENT}" "${ALERT_ID}" "${FILE}" "${KIND}" "${MESSAGE}" "${CREATED_AT}" "${SESSION_ID}" "${ANSWERS}" "${DELIVERY}" "${REQUEST_ID}" "${PERMISSION_JSON}" <<'PY'
-import json, pathlib, sys
+FILE="${SIGNAL_DIR}/dev-ready-${ALERT_ID}.json"
+/usr/bin/python3 - "${TITLE}" "${SUBTITLE}" "${SOURCE}" "${BUNDLE_ID}" "${AGENT}" "${ALERT_ID}" "${FILE}" "${KIND}" "${MESSAGE}" "${SESSION_ID}" "${ANSWERS}" "${DELIVERY}" "${REQUEST_ID}" "${PERMISSION_JSON}" <<'PY'
+import json, os, pathlib, sys, time
 
 (title, subtitle, source, bundle_id, agent, alert_id, path, kind, message,
- created_at, session_id, answers, delivery, request_id, permission) = sys.argv[1:16]
+ session_id, answers, delivery, request_id, permission) = sys.argv[1:15]
 payload = {"id": alert_id, "title": title}
 if subtitle:
     payload["subtitle"] = subtitle
@@ -98,12 +80,11 @@ if kind and kind != "finished":
     payload["kind"] = kind
 if message:
     payload["message"] = message
-try:
-    created = float(created_at)
-    if created > 0:
-        payload["createdAt"] = created
-except (TypeError, ValueError):
-    pass
+payload["createdAt"] = time.time()
+for key, variable in (("eventId", "NOTCHPILL_EVENT_ID"), ("subagentId", "NOTCHPILL_SUBAGENT_ID"),
+                      ("toolName", "NOTCHPILL_TOOL_NAME"), ("turnId", "NOTCHPILL_TURN_ID")):
+    if value := os.environ.get(variable):
+        payload[key] = value
 if session_id:
     payload["sessionId"] = session_id
 if answers:
@@ -119,7 +100,3 @@ staging = target.with_name("." + target.name + ".tmp")
 staging.write_text(json.dumps(payload), encoding="utf-8")
 staging.replace(target)
 PY
-
-if [ "$KIND" != "waiting" ]; then
-  notchpill_record_notify "$TITLE" "$SUBTITLE" "$SESSION_ID"
-fi

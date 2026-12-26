@@ -94,6 +94,13 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// hook passes one. This is the only field that distinguishes two agent
     /// sessions running in the *same project* from the *same terminal app*.
     var sessionId: String?
+    /// Producer turn or request identity, shared with a transcript when available.
+    var eventId: String?
+    /// An agent run within the session. The session id still locates its host.
+    var subagentId: String?
+    /// Tool identity used to verify T3 Codex MCP approvals.
+    var toolName: String?
+    var turnId: String?
     /// How this agent wants to be answered, e.g. `Yes:y|No:n|1|2|3`. See
     /// `AgentAnswer.parse`. Absent means Claude Code's set — what every hook
     /// written before this sent implicitly.
@@ -123,6 +130,10 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// default values, so a stored history written before this field existed
     /// would fail to decode. Read it through `completionCount`.
     var groupedCount: Int?
+    /// The first event that placed a folded row stays its stack sort key.
+    /// The completion date can advance without moving a row across its neighbors.
+    var stackDate: TimeInterval?
+
     /// How many lines the title may wrap to, when one is not enough.
     ///
     /// Peek titles are a single line because an agent's is a short label —
@@ -153,6 +164,11 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// "is there a question to show" — the peek row, the composer, and both
     /// height budgets read it, so they can't disagree about whether the space is
     /// reserved and whether anything fills it.
+    var isT3MCPApproval: Bool {
+        kind == .waiting && knownAgent == .codex && bundleId == T3ThreadMetadata.hostBundleID
+            && (toolName ?? message)?.hasPrefix("mcp__") == true
+    }
+
     var questionText: String? {
         guard kind == .waiting, let message, !message.isEmpty else { return nil }
         // The question is quoted from the agent, and for a permission request
@@ -194,7 +210,59 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
 
     /// Title and subtitle as they should appear on screen. Both are carried
     /// through from hook payloads, so neither is ours to trust.
-    var displayTitle: String { SecretRedactor.redact(title) }
+    var displayTitle: String {
+        if AgentSession.isTransportLabel(title) {
+            return fallbackTaskTitle
+        }
+        return SecretRedactor.redact(title)
+    }
+
+    private var fallbackTaskTitle: String {
+        switch knownAgent {
+        case .codex: return "Codex"
+        case .claudeCode: return "Claude Code"
+        case .cursor: return "Cursor"
+        case .openCode: return "OpenCode"
+        case nil: return agentLabel.map(SecretRedactor.redact) ?? "Agent"
+        }
+    }
+
+    func named(using metadata: T3ThreadMetadata?) -> DevReadyAlert {
+        var alert = self
+        if isT3MCPApproval, let message, message == toolName || message.hasPrefix("mcp__") {
+            alert.message = "Review the tool request in T3 Code"
+        }
+        guard let metadata else {
+            if !FollowUpReminder.isReminder(id: alert.id), AgentSession.isTransportLabel(alert.title) {
+                alert.title = alert.fallbackTaskTitle
+            }
+            return alert
+        }
+        if metadata.isSubagent, alert.subagentId == nil {
+            alert.subagentId = alert.sessionId
+        }
+        if FollowUpReminder.isReminder(id: alert.id) {
+            // Keep the reminder headline ("Still waiting on you" / "You have not looked at this"),
+            // while ensuring the task context is visible in the subtitle if not already there.
+            if AgentSession.isHumanTitle(metadata.title),
+               let task = AgentSession.summarize(metadata.title, limit: 140) {
+                let existing = alert.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if existing.isEmpty {
+                    alert.subtitle = task
+                } else if !existing.hasPrefix(task) {
+                    alert.subtitle = "\(task) · \(existing)"
+                }
+            }
+            return alert
+        }
+        if AgentSession.isHumanTitle(metadata.title),
+           let task = AgentSession.summarize(metadata.title, limit: 140) {
+            alert.title = task
+        } else if AgentSession.isTransportLabel(alert.title) {
+            alert.title = alert.fallbackTaskTitle
+        }
+        return alert
+    }
 
     /// Redaction first, always: the count is folded into the *redacted* text,
     /// so a grouped row can never become the one path that prints a secret a
@@ -228,11 +296,17 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// ever supersede would sit there offering to answer a question that is long
     /// gone.
     func isSameSession(as other: DevReadyAlert) -> Bool {
+        if hasUnknownSubagent || other.hasUnknownSubagent { return false }
         if let mine = sessionId, !mine.isEmpty,
            let theirs = other.sessionId, !theirs.isEmpty {
-            return mine == theirs
+            if let agent = knownAgent, let otherAgent = other.knownAgent, agent != otherAgent {
+                let cursorHost = "com.todesktop.230313mzl4w4u92"
+                guard bundleId == cursorHost, other.bundleId == cursorHost,
+                      agent == .cursor || otherAgent == .cursor else { return false }
+            }
+            return mine == theirs && subagentId == other.subagentId
         }
-        return bundleId == other.bundleId && title == other.title
+        return subagentId == other.subagentId && bundleId == other.bundleId && title == other.title
     }
 
     init(
@@ -251,7 +325,11 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         requestId: String? = nil,
         permissionPayload: String? = nil,
         agentMessage: String? = nil,
-        titleLines: Int? = nil
+        titleLines: Int? = nil,
+        eventId: String? = nil,
+        subagentId: String? = nil,
+        toolName: String? = nil,
+        turnId: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -269,13 +347,17 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         self.requestId = Self.normalized(requestId)
         self.permissionPayload = Self.normalized(permissionPayload)
         self.titleLines = titleLines
+        self.eventId = Self.normalized(eventId)
+        self.subagentId = Self.normalized(subagentId)
+        self.toolName = Self.normalized(toolName)
+        self.turnId = Self.normalized(turnId)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, subtitle, source, agent, bundleId, kind, message, createdAt, sessionId
         case answerSpec = "answers", deliverySpec = "delivery"
         case requestId, permissionPayload = "permission"
-        case groupedCount
+        case groupedCount, eventId, subagentId, toolName, turnId
     }
 
     /// Blank/whitespace-only ids are the same as absent — the shell writers omit
@@ -309,6 +391,10 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         permissionPayload = Self.normalized(try? c.decode(String.self, forKey: .permissionPayload))
         // Absent in every signal a hook writes and in any history stored before
         // folding existed; both mean "one completion".
+        eventId = Self.normalized(try? c.decode(String.self, forKey: .eventId))
+        subagentId = Self.normalized(try? c.decode(String.self, forKey: .subagentId))
+        toolName = Self.normalized(try? c.decode(String.self, forKey: .toolName))
+        turnId = Self.normalized(try? c.decode(String.self, forKey: .turnId))
         groupedCount = try? c.decode(Int.self, forKey: .groupedCount)
     }
 
@@ -341,8 +427,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
 
     /// Short label for the agent or source shown in the peek row.
     var agentLabel: String? {
-        if let agent, !agent.isEmpty { return agent }
-        if let source, !source.isEmpty { return source }
+        if let agent, !agent.isEmpty, !AgentSession.isTransportLabel(agent) { return agent }
+        if let source, !source.isEmpty, !AgentSession.isTransportLabel(source) { return source }
         return nil
     }
 
@@ -418,7 +504,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// The name to lead with, and the one to keep as a footnote. Nil second
     /// element when there is nothing distinct left to say.
     var displayIdentity: (lead: String, secondary: String?) {
-        let agentName = agent?.trimmingCharacters(in: .whitespaces)
+        let agentName = agent.flatMap { AgentSession.isTransportLabel($0) ? nil : $0 }?
+            .trimmingCharacters(in: .whitespaces)
         let hostName = source?.trimmingCharacters(in: .whitespaces)
         // Host in the lead only when it is a recognised app that is genuinely
         // hosting a different agent — otherwise the agent's own name is best.
@@ -641,7 +728,7 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
 
     static func parse(from data: Data) -> DevReadyAlert? {
         guard var alert = try? JSONDecoder().decode(DevReadyAlert.self, from: data) else { return nil }
-        if alert.id.isEmpty { alert.id = UUID().uuidString }
+        alert.id = Self.normalized(alert.id) ?? UUID().uuidString
         guard !alert.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return alert
     }
@@ -666,7 +753,11 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
             answerSpec: userInfo["answers"] as? String,
             deliverySpec: userInfo["delivery"] as? String,
             requestId: userInfo["requestId"] as? String,
-            permissionPayload: userInfo["permission"] as? String
+            permissionPayload: userInfo["permission"] as? String,
+            eventId: userInfo["eventId"] as? String,
+            subagentId: userInfo["subagentId"] as? String,
+            toolName: userInfo["toolName"] as? String,
+            turnId: userInfo["turnId"] as? String
         )
     }
 }
@@ -675,22 +766,18 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
 enum AlertKind: String, Codable { case finished, waiting }
 
 extension DevReadyAlert {
+    private var hasUnknownSubagent: Bool {
+        kind == .finished && subagentId == nil && subtitle?.lowercased().hasPrefix("subagent finished") == true
+    }
+
     var completionCount: Int { max(1, groupedCount ?? 1) }
 
-    /// What a folded row is keyed on: the project, within one host app.
-    ///
-    /// `title` is the project or worktree ("NotchPill", "fix-the-thing") and
-    /// `source` the app it is running in, so two terminals working on the same
-    /// repo stay separate rows — they are separate things to go and look at —
-    /// while a session and its subagents in one place become one.
-    ///
-    /// `nil` for anything that must not fold. Only `finished` folds: a
-    /// `waiting` alert carries the answer buttons and the reply target, and
-    /// collapsing two of those would take away the ability to answer either.
+    /// Repeated completions in the same session or delegated thread share a row.
+    /// Distinct child agents keep their own rows, even with the same task title.
     var completionGroupKey: String? {
-        guard kind == .finished else { return nil }
+        guard kind == .finished, !hasUnknownSubagent else { return nil }
         guard let title = title.isEmpty ? nil : title else { return nil }
-        return "\(source ?? "")\u{1}\(title)"
+        return "\(source ?? "")\u{1}\(agent ?? "")\u{1}\(sessionId ?? "")\u{1}\(subagentId ?? "")\u{1}\(title)"
     }
 
     /// Folds `other` into this row, keeping this row's identity so anything
@@ -699,6 +786,7 @@ extension DevReadyAlert {
     func folding(_ other: DevReadyAlert) -> DevReadyAlert {
         var merged = self
         merged.groupedCount = completionCount + other.completionCount
+        merged.stackDate = stackDate ?? createdAt ?? 0
         if let theirs = other.createdAt, theirs > (createdAt ?? 0) {
             merged.createdAt = theirs
         }
@@ -711,13 +799,13 @@ extension DevReadyAlert {
 
     /// Orders a burst of activity into the one thing that merits attention
     /// first, followed by the quiet backlog. A blocked agent always outranks a
-    /// completion notification; among equal kinds, the newest event wins.
+    /// completion. Among equal kinds, the newest row takes focus.
     static func focusOrdered(_ alerts: [DevReadyAlert]) -> [DevReadyAlert] {
         alerts.sorted { lhs, rhs in
             let lhsPriority = lhs.kind == .waiting ? 0 : 1
             let rhsPriority = rhs.kind == .waiting ? 0 : 1
             if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
-            return (lhs.createdAt ?? 0) > (rhs.createdAt ?? 0)
+            return (lhs.stackDate ?? lhs.createdAt ?? 0) > (rhs.stackDate ?? rhs.createdAt ?? 0)
         }
     }
 
