@@ -1,11 +1,20 @@
 name: Tests
 
+# Branches are tested through their pull request. Running on every push as well
+# would use a second scarce macOS runner for the same commit.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push to a pull request replaces the run in progress. Runs on main
+# always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
