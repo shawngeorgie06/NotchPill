@@ -19,15 +19,18 @@ The installed app keeps its settings and notification history under `com.local.n
     -c "Set :CFBundleName NotchPill Verify" -c "Set :CFBundleDisplayName NotchPill Verify" \
     "build-dev/verify/NotchPill Verify.app/Contents/Info.plist" &&
   codesign --force --deep --options runtime --entitlements NotchPill/NotchPill.entitlements \
-    --sign "NotchPill Self-Signed" "build-dev/verify/NotchPill Verify.app"
-codesign -dv "build-dev/verify/NotchPill Verify.app" 2>&1 | grep ^Identifier   # com.local.notchpill.verify
+    --sign "NotchPill Self-Signed" "build-dev/verify/NotchPill Verify.app" &&
+  codesign -dv "build-dev/verify/NotchPill Verify.app" 2>&1 | grep ^Identifier   # com.local.notchpill.verify
 ```
 
-Do not go on if the last line prints any other id. Do not run `build-dev.sh` without `--no-install`: that replaces `/Applications/NotchPill Dev.app` and opens it on the real agent signals in `~/.notchpill`.
+Do not go on unless the last line prints that id. If it prints nothing, a step failed and any copy already there is an old one. Do not run `build-dev.sh` without `--no-install`: that replaces `/Applications/NotchPill Dev.app` and opens it on the real agent signals in `~/.notchpill`.
 
 ## 2. Run the self-checks
 
 ```bash
+defaults delete com.local.notchpill.verify 2>/dev/null      # left over from an interrupted run
+defaults write com.local.notchpill.verify showCalendar -bool false            # on by default
+defaults write com.local.notchpill.verify showExpandedCalendar -bool false
 NPHOME="$(mktemp -d /tmp/notchpill-home.XXXX)"; echo "$NPHOME"
 CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_DIAG=1 \
   "build-dev/verify/NotchPill Verify.app/Contents/MacOS/NotchPill"
@@ -45,18 +48,19 @@ Run these in order. The timing tests are separate so that load from the other te
 
 ```bash
 ./Scripts/setup-vendor.sh              # once per checkout
+NPTESTS="$(mktemp -d /tmp/notchpill-tests.XXXX)"; echo "$NPTESTS"     # new each time, so no old build is tested
 xcodebuild test -quiet -project NotchPill.xcodeproj -scheme NotchPill \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath /tmp/notchpill-tests \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$NPTESTS" \
   CODE_SIGNING_ALLOWED=NO PRODUCT_BUNDLE_IDENTIFIER=com.local.notchpill.verify-tests \
   -skip-testing:NotchPillTests/ProcessRunnerDescendantTests
 xcodebuild test-without-building -quiet -project NotchPill.xcodeproj -scheme NotchPill \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath /tmp/notchpill-tests \
+  -destination 'platform=macOS,arch=arm64' -derivedDataPath "$NPTESTS" \
   CODE_SIGNING_ALLOWED=NO -only-testing:NotchPillTests/ProcessRunnerDescendantTests
 ```
 
 Keep the `PRODUCT_BUNDLE_IDENTIFIER` setting. The tests run inside the app, and some save sample notifications. Without it, those go into the installed app's history.
 
-Keep the build folder outside any path that contains "claude", such as a worktree under `.claude/`. `aRecycledPidIsNotTheAgent` fails there, because the app recognises Claude by looking for that word in a process's path. Use a different folder for each checkout you test at the same time.
+Keep the build folder outside any path that contains "claude", such as a worktree under `.claude/`. `aRecycledPidIsNotTheAgent` fails there, because the app recognises Claude by looking for that word in a process's path.
 
 To get pictures of the cards, put `TEST_RUNNER_NOTCHPILL_VISUAL_FIXTURE_DIR="$PWD/build/visual-fixtures"` before the first `xcodebuild`, then open the images in that folder and look at them.
 
@@ -79,7 +83,7 @@ CFFIXED_USER_HOME="$NPHOME" NOTCHPILL_FORCE_EXPAND=1 NOTCHPILL_LOG_STDOUT=1 \
 HOME="$NPHOME" ./Scripts/notify-notchpill.sh "Sample finished" "Sample project" Terminal com.apple.Terminal
 ```
 
-This copy starts with default settings and no macOS permissions. Leave the calendar cards off, because turning one on asks for access to the user's real events. Grant it Accessibility only if the change needs that, and ask first.
+This copy has default settings, except that step 2 turned the calendar off. Leave it off, because it reads the user's real events. Grant it Accessibility only if the change needs that, and ask first.
 
 The pill still shows the real track and front app. This repository is public, so prefer the sample card pictures from step 3, and check any screenshot for private text before you attach it. The README lists the other flags. `NOTCHPILL_LOG_AGENTS` and `NOTCHPILL_LOG_PEEKS` record project names and message text, so do not paste those logs into an issue or pull request.
 
@@ -95,7 +99,7 @@ tccutil reset All com.local.notchpill.verify
 
 `defaults` reports an error for an id that was never used, which is fine. If `tccutil` says there is no such bundle identifier, macOS never registered the copy; if you granted it a permission anyway, remove it by hand in System Settings.
 
-Then delete the `$NPHOME` folder.
+Then delete the `$NPHOME` and `$NPTESTS` folders.
 
 ## Report
 
