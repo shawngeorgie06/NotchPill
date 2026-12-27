@@ -482,7 +482,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// agent runs in. Claude Code in Cursor's terminal has Cursor's bundle id too.
     var isFromItsOwnApp: Bool {
         guard let bundleId = bundleId?.trimmingCharacters(in: .whitespaces),
-              Self.desktopAgentBundleIds.contains(bundleId) else { return false }
+              Self.desktopAgentBundleIds.contains(bundleId),
+              agent != nil else { return false }  // `source` only names the app it was in.
         switch knownAgent {
         case .codex: return bundleId.hasPrefix("com.openai.")
         case .cursor: return !bundleId.hasPrefix("com.openai.")

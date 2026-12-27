@@ -100,9 +100,15 @@ def lines_inside_strings(text):
             inside.update(range(first + 1, first + 1 + token[0].count("\n")))
     return inside
 def unquote(quoted):
-    """The value of a one-line string, or None for an escape JSON does not have."""
-    try: return json.loads(quoted) if quoted[0] == "\"" else quoted[1:-1]
-    except ValueError: return None
+    """The value of a one-line string, or None when it is not valid."""
+    if quoted[0] != "\"":
+        return quoted[1:-1]
+    def as_json(escape):
+        # The escapes TOML has and JSON does not: \UXXXXXXXX, \xXX and \e.
+        code = escape[1] or escape[2] or (escape[3] and "1b")
+        return json.dumps(chr(int(code, 16)))[1:-1] if code else escape[0]
+    try: return json.loads(re.sub(r"\\(?:U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2})|(e)|.)", as_json, quoted), strict=False)
+    except (ValueError, OverflowError): return None
 '
 # ── Claude Code ───────────────────────────────────────────────────────────────
 # Hooks live in ~/.claude/settings.json. Stop/SubagentStop peek when a turn ends;

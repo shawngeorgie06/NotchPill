@@ -413,6 +413,8 @@ struct AlertOriginTests {
         #expect(own(cursor, "cursor") && own(cursor, "Composer") && own("com.openai.codex", "codex"))
         for agent in ["claude-code", "codex", "opencode", "amp", "explore", nil] { #expect(!own(cursor, agent)) }
         for agent in ["cursor", "amp", nil] { #expect(!own("com.openai.codex", agent)) }
+        // The app's name alone doesn't say which program in it asked.
+        #expect(!DevReadyAlert(id: "a", title: "p", source: "Cursor", bundleId: cursor).isFromItsOwnApp)
         for app in [terminal, "com.microsoft.VSCode", nil] { #expect(!own(app, "claude-code") && !own(app, nil)) }
     }
 
