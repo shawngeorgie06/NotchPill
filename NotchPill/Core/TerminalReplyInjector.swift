@@ -149,7 +149,7 @@ enum TerminalReplyInjector {
     @discardableResult
     static func send(text: String, bundleId: String?, appendReturn: Bool = true,
                      delivery: Delivery = .paste, returnFocus: Bool = false,
-                     origin: AgentOrigin?,
+                     origin: AgentOrigin?, isAgentsOwnApp: Bool,
                      completion: @escaping @MainActor (ReplyError?) -> Void) -> ReplyError? {
         let app = (bundleId?.isEmpty == false)
             ? NSRunningApplication.runningApplications(withBundleIdentifier: bundleId!).first
@@ -168,7 +168,7 @@ enum TerminalReplyInjector {
             await previous?.value
             let error = await deliver(text: text, bundleId: bundleId ?? "", appendReturn: appendReturn,
                                       delivery: delivery, returnFocus: returnFocus, origin: origin,
-                                      effects: Effects())
+                                      isAgentsOwnApp: isAgentsOwnApp, effects: Effects())
             log(error.map { "FAILED: \($0)" } ?? "delivered")
             completion(error)
         }
@@ -178,9 +178,11 @@ enum TerminalReplyInjector {
     /// Everything after the pre-flight checks. nil when the reply went in.
     @MainActor
     static func deliver(text: String, bundleId: String, appendReturn: Bool, delivery: Delivery,
-                        returnFocus: Bool, origin: AgentOrigin?, effects: Effects) async -> ReplyError? {
+                        returnFocus: Bool, origin: AgentOrigin?, isAgentsOwnApp: Bool,
+                        effects: Effects) async -> ReplyError? {
         let target: TerminalSessionTarget
-        switch await TerminalSessionTarget.resolve(bundleId: bundleId, origin: origin, effects: effects) {
+        switch await TerminalSessionTarget.resolve(bundleId: bundleId, origin: origin,
+                                                  isAgentsOwnApp: isAgentsOwnApp, effects: effects) {
         case .failure(let error): return error
         case .success(let found): target = found
         }
@@ -226,7 +228,8 @@ enum TerminalReplyInjector {
         // routinely costs more than 600ms, and overrunning this discards the send.
         for _ in 0..<125 where effects.frontmost() != bundleId { await effects.sleep(0.02) }
         // Then briefly for the tab itself, which can switch a moment later. The
-        // deadline is for a terminal that takes seconds over each answer.
+        // deadline is for a terminal that takes seconds over each answer. It stops
+        // new tries only: a slow answer is followed by fresh checks, so it can be used.
         let deadline = Date().addingTimeInterval(3)
         var saved: (contents: ClipboardContents, version: Int)?
         var ready = Readiness.elsewhere
@@ -298,19 +301,22 @@ enum TerminalReplyInjector {
 
     /// Whether a key pressed now would reach the agent.
     ///
-    /// The front app is looked at last: the other checks take long enough for a
-    /// person to switch windows, and it is what decides where a key goes.
+    /// Slowest first, so what the later ones find is fresh: asking for the front
+    /// tab can take seconds, long enough for the agent to quit. The front app is
+    /// last, as it is what decides where a key goes.
     @MainActor
     private static func readiness(of target: TerminalSessionTarget, bundleId: String,
                                   origin: AgentOrigin?, effects: Effects) async -> Readiness {
-        guard await isPresent(origin, effects: effects) else { return .agentGone }
+        var tab = Readiness.ready
         if let front = target.frontSession {
             switch await effects.script(front.script) {
             case .value(front.expected): break
-            case .value, .failed: return .elsewhere
-            case .denied: return .denied
+            case .value, .failed: tab = .elsewhere
+            case .denied: tab = .denied
             }
         }
+        guard await isPresent(origin, effects: effects) else { return .agentGone }
+        guard tab == .ready else { return tab }
         return effects.frontmost() == bundleId ? .ready : .elsewhere
     }
 

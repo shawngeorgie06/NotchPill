@@ -478,6 +478,18 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         "com.todesktop.230313mzl4w4u92",                // Cursor
     ]
 
+    /// Whether the app is the agent itself, rather than one showing a terminal the
+    /// agent runs in. Claude Code in Cursor's terminal has Cursor's bundle id too.
+    var isFromItsOwnApp: Bool {
+        guard let bundleId = bundleId?.trimmingCharacters(in: .whitespaces),
+              Self.desktopAgentBundleIds.contains(bundleId) else { return false }
+        switch knownAgent {
+        case .claudeCode, .openCode: return false
+        case .codex: return bundleId.hasPrefix("com.openai.")
+        case .cursor, nil: return true  // Cursor's sub-agents go by their own names.
+        }
+    }
+
     /// Whether delivering a reply also sends it.
     ///
     /// A terminal agent is a prompt waiting on a line: text plus Return is the

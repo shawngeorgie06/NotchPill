@@ -211,6 +211,12 @@ KNOWN_HEADER = re.compile(r"\s*(?:\[\s*hooks(?:\.state(?:\." + QUOTED + r")?)?\s
                           r"|\[\[\s*hooks\.\w+(?:\.hooks)?\s*\]\])\s*(?:#.*)?")
 HOOKS_KEY = re.compile(r"""\s*["']?hooks["']?\s*[.=]""")
 SCALAR = re.compile(r"\s*[\w-]+\s*=\s*(?:" + QUOTED + r"|[\w.+:-]+)\s*(?:#.*)?")
+COMMAND_KEY = r"""\s*(?:command|"command"|'command')\s*=\s*"""
+COMMAND = re.compile(COMMAND_KEY + QUOTED + r"\s*(?:#.*)?")
+def odd_handler_line(line):
+    """Lines that could hold a command `command_of` can't read."""
+    return ('"""' in line or "'''" in line or re.match(r"""\s*"[^"]*\\""", line)
+            or re.match(COMMAND_KEY, line) and not COMMAND.fullmatch(line))
 STATE = re.compile(r"\s*" + QUOTED + r"\s*=\s*\{.*\}\s*(?:#.*)?")
 def unknown_line(section):
     header = section["header"]
@@ -226,17 +232,18 @@ def unknown_line(section):
     if re.match(r"\s*\[\s*hooks\.state\s*\]", header):
         return next((l for l in lines if not STATE.fullmatch(l)), None)
     if re.match(r"\s*\[\[\s*hooks\.\w+\s*\]\]", header):
-        return next((l for l in lines if HOOKS_KEY.match(l)), None)
+        return next((l for l in lines if HOOKS_KEY.match(l) or odd_handler_line(l)), None)
+    return next((l for l in lines if odd_handler_line(l)), None)
 for section in sections:
     if unknown_line(section):
-        if mode == "uninstall" and not any(is_ours(unquote(q)) for q in re.findall(QUOTED, text)):
+        if mode == "uninstall" and "codex-notify.sh" not in text:
             raise SystemExit(0)
         raise SystemExit("config.toml writes its hooks in a form this script can't edit — not touching it:\n  "
                          + unknown_line(section).strip()[:100])
 
 def command_of(section):
     for line in section["body"]:
-        m = re.match(r"\s*command\s*=\s*" + QUOTED, line)
+        m = COMMAND.fullmatch(line)
         if m:
             return unquote(m[1])
 
@@ -468,7 +475,7 @@ if sys.argv[1].endswith(".json"):
     found = commands(json.loads(text))
 else:
     found = [json.loads(basic) if basic else literal[1:-1] for basic, literal in re.findall(
-        r"""(?m)^[^#\n]*?\bcommand\s*=\s*(?:("(?:[^"\\]|\\.)*")|('[^']*'))""", text)]
+        r"""(?m)^[^#\n]*?\bcommand["']?\s*=\s*(?:("(?:[^"\\]|\\.)*")|('[^']*'))""", text)]
 sys.exit(not any(is_ours(command) for command in found))
 PY
 }

@@ -85,7 +85,7 @@ private final class FakeDesktop {
                  origin: AgentOrigin? = origin()) async -> ReplyError? {
         await TerminalReplyInjector.deliver(text: text, bundleId: bundleId, appendReturn: appendReturn,
                                             delivery: delivery, returnFocus: returnFocus,
-                                            origin: origin, effects: effects)
+                                            origin: origin, isAgentsOwnApp: bundleId == cursor, effects: effects)
     }
 
     /// Nothing reached any app.
@@ -158,7 +158,7 @@ struct AgentPresenceTests {
 struct TerminalSessionTargetTests {
     private func resolve(_ bundleId: String, _ origin: AgentOrigin?,
                          _ desktop: FakeDesktop? = nil) async -> Result<TerminalSessionTarget, ReplyError> {
-        await TerminalSessionTarget.resolve(bundleId: bundleId, origin: origin,
+        await TerminalSessionTarget.resolve(bundleId: bundleId, origin: origin, isAgentsOwnApp: bundleId == cursor,
                                             effects: (desktop ?? FakeDesktop()).effects)
     }
 
@@ -169,7 +169,7 @@ struct TerminalSessionTargetTests {
     }
 
     @Test func withoutAnOriginATerminalIsRefused() async {
-        for app in [terminal, iTerm, cmux, warp, "com.mitchellh.ghostty"] {
+        for app in [terminal, iTerm, cmux, warp, "com.mitchellh.ghostty", "com.microsoft.VSCode"] {
             #expect(await resolve(app, nil) == .failure(.sessionNotFound))
         }
         #expect(await resolve(warp, origin()) == .success(.app))
@@ -272,6 +272,13 @@ struct ReplyDeliveryTests {
 
     @Test func nothingIsTypedWhenTheAgentQuitsDuringTheSwitch() async {
         desktop.on["activate \(terminal)"] = { self.desktop.agent = nil }
+        #expect(await desktop.deliver() == .sessionNotFound)
+        #expect(!desktop.log.contains("type yes"))
+    }
+
+    /// Asking the terminal for its front tab can take seconds.
+    @Test func nothingIsTypedWhenTheAgentQuitsDuringTheTabCheck() async {
+        desktop.on["front session"] = { self.desktop.agent = nil }
         #expect(await desktop.deliver() == .sessionNotFound)
         #expect(!desktop.log.contains("type yes"))
     }
@@ -396,6 +403,16 @@ struct AlertOriginTests {
     private func alert(at time: Double?, pid: Int32) -> DevReadyAlert {
         DevReadyAlert(id: "\(pid)", title: "p", bundleId: "app.\(pid)", createdAt: time, agentMessage: "from \(pid)",
                       origin: AgentOrigin(pid: pid, started: started))
+    }
+
+    /// Only then may a reply go in without knowing the agent's process.
+    @Test func anAgentInAnotherAppsTerminalIsNotThatApp() {
+        func own(_ bundleId: String?, _ agent: String?) -> Bool {
+            DevReadyAlert(id: "a", title: "p", agent: agent, bundleId: bundleId).isFromItsOwnApp
+        }
+        #expect(own(cursor, "cursor") && own(cursor, "explore") && own("com.openai.codex", "codex"))
+        for agent in ["claude-code", "codex", "opencode"] { #expect(!own(cursor, agent)) }
+        for app in [terminal, "com.microsoft.VSCode", nil] { #expect(!own(app, "claude-code") && !own(app, nil)) }
     }
 
     @Test func foldingKeepsTheNewestAgentWithItsMessage() {

@@ -85,7 +85,7 @@ extension AgentOrigin {
 /// agent's prompt, so anything short of the agent's own terminal is refused.
 enum TerminalSessionTarget: Equatable {
     /// An app that can't tell us about its tabs. Only the app is checked, and
-    /// for a terminal also that the agent is still running.
+    /// where the agent is known also that it is still running.
     case app
     /// A Terminal or iTerm session, named by its tty.
     case tty(bundleId: String, tty: String)
@@ -97,14 +97,14 @@ enum TerminalSessionTarget: Equatable {
     typealias Script = @MainActor (String) async -> TerminalScriptResult
 
     @MainActor
-    static func resolve(bundleId: String, origin: AgentOrigin?,
+    static func resolve(bundleId: String, origin: AgentOrigin?, isAgentsOwnApp: Bool,
                         effects: TerminalReplyInjector.Effects) async
         -> Result<TerminalSessionTarget, ReplyError> {
         let namesItsTabs = TerminalDirectDelivery.supports(bundleId: bundleId)
         guard let origin else {
-            // With no agent left, a terminal's shell would run the reply.
-            return DevReadyAlert.terminalHostBundleIds.contains(bundleId)
-                ? .failure(.sessionNotFound) : .success(.app)
+            // Any other app may be showing a terminal, and with no agent left in
+            // it the shell would run the reply.
+            return isAgentsOwnApp ? .success(.app) : .failure(.sessionNotFound)
         }
         guard case .present(let tty) = origin.presence(in: await effects.process(origin.pid)) else {
             return .failure(.sessionNotFound)

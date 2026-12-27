@@ -2137,7 +2137,7 @@ final class NotchController {
             text: text, bundleId: alert.bundleId,
             appendReturn: alert.submitsOnDelivery,
             returnFocus: AppSettings.shared.returnFocusAfterReply,
-            origin: alert.origin,
+            origin: alert.origin, isAgentsOwnApp: alert.isFromItsOwnApp,
             completion: late) {
             showReplyError(err, alert: alert,
                            grantCopy: "Grant Accessibility to send replies",
@@ -2187,7 +2187,7 @@ final class NotchController {
                                                 appendReturn: answer.appendsReturn,
                                                 delivery: alert.answerDelivery,
                                                 returnFocus: AppSettings.shared.returnFocusAfterReply,
-                                                origin: alert.origin,
+                                                origin: alert.origin, isAgentsOwnApp: alert.isFromItsOwnApp,
                                                 completion: { err in if let err { surface(err) } }) {
             surface(err)
             return
