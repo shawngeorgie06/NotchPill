@@ -12,6 +12,9 @@
 
 set -euo pipefail
 
+# What is written here can hold commands and prompts: keep it to this user.
+umask 077
+
 TITLE="${1:-Ready}"
 SUBTITLE="${2:-}"
 SOURCE="${3:-Cursor}"
@@ -21,6 +24,7 @@ SCOPE="${6:-main}"
 
 PENDING_DIR="${HOME}/.notchpill/pending"
 mkdir -p "${PENDING_DIR}"
+chmod 700 "${HOME}/.notchpill" 2>/dev/null || true
 
 case "$SCOPE" in
   main)

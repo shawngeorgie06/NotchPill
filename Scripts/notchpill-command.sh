@@ -2,7 +2,6 @@
 # Report one opt-in developer command to NotchPill while preserving its output
 # and exit status. Example: notchpill-command.sh --title 'Unit tests' -- npm test
 set -uo pipefail
-umask 077
 
 usage() {
   printf 'Usage: %s [--title TITLE] [--project PATH] [--source NAME] [--bundle-id ID] -- command [args...]\n' "$0" >&2
@@ -49,7 +48,10 @@ started_at="$(/bin/date +%s)"
 terminal_tty="$(/usr/bin/tty 2>/dev/null || true)"
 [[ "$terminal_tty" == "not a tty" ]] && terminal_tty=""
 state_dir="${NOTCHPILL_COMMAND_DIR:-${HOME}/.notchpill/commands}"
-/bin/mkdir -p "$state_dir" || exit 73
+# Private to this user. Set only for the folder, so the command keeps its own
+# umask; the state files are made private by mkstemp.
+(umask 077 && /bin/mkdir -p "$state_dir") || exit 73
+[[ -n "${NOTCHPILL_COMMAND_DIR:-}" ]] || /bin/chmod 700 "${HOME}/.notchpill" "$state_dir" 2>/dev/null || true
 file="$state_dir/$command_id.json"
 
 write_state() {

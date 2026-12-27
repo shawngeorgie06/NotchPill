@@ -21,6 +21,9 @@
 
 set -euo pipefail
 
+# What is written here can hold commands and prompts: keep it to this user.
+umask 077
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=notchpill-dedup.sh
 source "$ROOT/Scripts/notchpill-dedup.sh"
@@ -68,6 +71,7 @@ PY
 
 SIGNAL_DIR="${HOME}/.notchpill/signals"
 mkdir -p "${SIGNAL_DIR}"
+chmod 700 "${HOME}/.notchpill" 2>/dev/null || true
 
 # Unix epoch seconds. NotchPill uses this to demote a stale "waiting" signal to
 # "finished" — a signal queued to disk while the app was closed can be hours old,

@@ -28,6 +28,9 @@
 #     docs/CODEX-HOOK.md.
 set -euo pipefail
 
+# What is written here can hold commands and prompts: keep it to this user.
+umask 077
+
 EVENT="${1:-Stop}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -211,6 +214,7 @@ case "$EVENT" in
       DUMP="${HOME}/.notchpill/codex-permission-payload.json"
       if [[ ! -f "$DUMP" ]]; then
         mkdir -p "${HOME}/.notchpill" 2>/dev/null \
+          && chmod 700 "${HOME}/.notchpill" 2>/dev/null \
           && printf '%s' "$INPUT" > "$DUMP" 2>/dev/null || true
       fi
     fi

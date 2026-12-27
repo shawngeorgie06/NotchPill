@@ -1293,18 +1293,28 @@ struct OnboardingGateTests {
 
 @Suite("Agent hook detection")
 struct AgentHookDetectionTests {
-    // Detection must agree with the installer's own --status, which greps
-    // case-insensitively for the same word.
-    @Test("finds the marker whatever the case")
+    @Test("finds the scripts the installer adds")
     func findsMarker() {
         #expect(AgentHooks.isInstalled(inConfig: #"{"command": "notchpill-agent-question.sh"}"#))
-        #expect(AgentHooks.isInstalled(inConfig: "command = \"/x/NotchPill/hook.sh\""))
+        #expect(AgentHooks.isInstalled(inConfig: "command = \"/x/Scripts/codex-notify.sh\""))
+        #expect(AgentHooks.isInstalled(inConfig: #"{"command": "/x\/Scripts\/claude-code-notify.sh"}"#))
+    }
+
+    // Detection must agree with the installer's own --status.
+    @Test("the installer looks for the same scripts")
+    func matchesInstaller() throws {
+        let installer = try String(contentsOf: repositoryFile("Scripts/install-agent-hooks.sh"),
+                                   encoding: .utf8)
+        #expect(installer.contains("OURS_IN_CONFIG='\(AgentHooks.hookPattern)'\n"))
     }
 
     @Test("an unrelated config is not wired up")
     func noMarker() {
         #expect(!AgentHooks.isInstalled(inConfig: #"{"hooks": {"Stop": []}}"#))
         #expect(!AgentHooks.isInstalled(inConfig: ""))
+        // Another tool's hook that happens to mention NotchPill.
+        #expect(!AgentHooks.isInstalled(inConfig: #"{"command": "/x/my-notchpill-logger.sh"}"#))
+        #expect(!AgentHooks.isInstalled(inConfig: "command = \"/x/NotchPill/hook.sh\""))
     }
 
     @Test("ANSI colouring is stripped from the transcript")
@@ -2176,6 +2186,19 @@ struct PermissionDecisionTests {
 
         let data = try Data(contentsOf: PermissionDecision.file(for: "req-1", home: home))
         #expect(PermissionDecision.parse(data) == decision)
+    }
+
+    @Test("Only this user can read a decision")
+    func privateFile() throws {
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        try PermissionDecision(requestId: "req-1", verdict: .allow).write(home: home)
+
+        let file = PermissionDecision.file(for: "req-1", home: home)
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let folder = file.deletingLastPathComponent()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [file.lastPathComponent])
     }
 
     @Test("A denial carries its reason back to the agent")

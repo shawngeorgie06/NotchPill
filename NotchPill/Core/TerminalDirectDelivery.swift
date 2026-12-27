@@ -13,10 +13,8 @@ import AppKit
 /// frontmost — verified end to end, with the reply arriving while FaceTime held
 /// focus throughout.
 ///
-/// Everything here is best-effort. Any doubt at all — an ambiguous target, text
-/// that cannot be represented safely, a terminal with no scripting — returns
-/// `false` and lets the focus-stealing path handle it, because a reply that
-/// arrives with a flicker beats one that goes to the wrong window.
+/// The session is worked out first, by `TerminalSessionTarget`. Text this path
+/// cannot carry is left to the focus path, which uses the same session.
 enum TerminalDirectDelivery {
     /// Terminals that can be written to without being focused.
     ///
@@ -28,12 +26,8 @@ enum TerminalDirectDelivery {
         "com.cmuxterm.app", "com.apple.Terminal", "com.googlecode.iterm2",
     ]
 
-    /// Terminals located by the agent's controlling tty rather than by working
-    /// directory. cmux exposes a panel's directory but not its tty; these two
-    /// are the other way round.
-    static let ttyAddressedBundleIds: Set<String> = [
-        "com.apple.Terminal", "com.googlecode.iterm2",
-    ]
+    static let cmuxBundleId = "com.cmuxterm.app"
+    static let terminalBundleId = "com.apple.Terminal"
 
     static func supports(bundleId: String?) -> Bool {
         guard let bundleId else { return false }
@@ -55,51 +49,24 @@ enum TerminalDirectDelivery {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    /// Locates the panel by working directory, exactly as the jump-to-session
-    /// script does, and declines when the answer is not unique — writing a
-    /// reply into the wrong agent is worse than a flicker.
-    static func cmuxScript(text: String, directory: String?, appendReturn: Bool) -> String? {
-        guard canRepresent(text) else { return nil }
-        let body = escaped(text)
+    /// Writes to the cmux terminal with this id, and submits it when asked.
+    static func cmuxScript(text: String, terminalId: String, appendReturn: Bool) -> String? {
+        guard canRepresent(text), !terminalId.isEmpty else { return nil }
         let submit = appendReturn
-            ? "                perform action \"text:\\\\r\" on target\n" : ""
-        guard let directory, !directory.isEmpty else {
-            // No directory to match on: only safe when there is exactly one
-            // terminal open anywhere, which is common enough to be worth it.
-            return """
-            tell application "cmux"
-                set found to {}
-                repeat with cmuxWindow in windows
-                    repeat with cmuxTab in tabs of cmuxWindow
-                        try
-                            set end of found to focused terminal of cmuxTab
-                        end try
-                    end repeat
-                end repeat
-                if (count of found) is not 1 then return false
-                set target to item 1 of found
-                input text "\(body)" to target
-            \(submit)    return true
-            end tell
-            """
-        }
+            ? "\n                    perform action \"text:\\\\r\" on target" : ""
         return """
         tell application "cmux"
-            set found to {}
             repeat with cmuxWindow in windows
                 repeat with cmuxTab in tabs of cmuxWindow
-                    try
-                        set cmuxTerminal to focused terminal of cmuxTab
-                        if working directory of cmuxTerminal is "\(escaped(directory))" then
-                            set end of found to cmuxTerminal
+                    repeat with target in terminals of cmuxTab
+                        if id of target is "\(escaped(terminalId))" then
+                            input text "\(escaped(text))" to target\(submit)
+                            return true
                         end if
-                    end try
+                    end repeat
                 end repeat
             end repeat
-            if (count of found) is not 1 then return false
-            set target to item 1 of found
-            input text "\(body)" to target
-        \(submit)    return true
+            return false
         end tell
         """
     }
@@ -154,48 +121,35 @@ enum TerminalDirectDelivery {
         """
     }
 
-    /// Attempts focus-free delivery. `false` means "not handled" — never
-    /// "handled badly": the script returns false rather than guessing whenever
-    /// the target is ambiguous.
+    enum Outcome: Equatable {
+        case delivered
+        /// This text or terminal can't be served this way. Nothing was sent.
+        case unsupported
+        /// `deliveryFailed` when the script broke part-way: some of the text
+        /// may have arrived, so sending it again another way could double it.
+        case failed(ReplyError)
+    }
+
     @MainActor
-    static func send(text: String, bundleId: String?, directory: String?,
-                     appendReturn: Bool,
-                     agent: String? = nil,
-                     resolveTTY: (String?, String?) -> String? = { directory, agent in
-                         AgentSessionLocator.tty(forDirectory: directory, agent: agent,
-                                                 in: AgentSessionLocator.processTable())
-                     }) -> Bool {
-        guard let bundleId, supports(bundleId: bundleId) else { return false }
+    static func send(text: String, to target: TerminalSessionTarget, appendReturn: Bool,
+                     script: TerminalSessionTarget.Script = TerminalScriptResult.run) -> Outcome {
         let source: String?
-        if ttyAddressedBundleIds.contains(bundleId) {
-            // No tty means no way to name the tab. Declining here is the whole
-            // safety story for these two: unlike cmux there is no "only one
-            // terminal open" fallback, because a stray Terminal window is
-            // ordinary and writing a reply into someone's shell is not.
-            guard let tty = resolveTTY(directory, agent), !tty.isEmpty else {
-                TerminalReplyInjector.log("direct delivery declined "
-                                          + "(no tty for \(bundleId)) — falling back")
-                return false
-            }
-            source = bundleId == "com.apple.Terminal"
-                ? terminalScript(text: text, tty: tty, appendReturn: appendReturn)
-                : iTermScript(text: text, tty: tty, appendReturn: appendReturn)
-        } else {
-            source = cmuxScript(text: text, directory: directory, appendReturn: appendReturn)
+        switch target {
+        case .cmux(let id):
+            source = cmuxScript(text: text, terminalId: id, appendReturn: appendReturn)
+        case .tty(terminalBundleId, let tty):
+            source = terminalScript(text: text, tty: tty, appendReturn: appendReturn)
+        case .tty(_, let tty):
+            source = iTermScript(text: text, tty: tty, appendReturn: appendReturn)
+        case .tmux:
+            source = nil
         }
-        guard let source else { return false }
-        var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error {
-            // Automation can be denied, and that must not look like "delivered".
-            TerminalReplyInjector.log("direct delivery failed: "
-                                      + "\(error[NSAppleScript.errorNumber] ?? "?")")
-            return false
+        guard let source else { return .unsupported }
+        switch script(source) {
+        case .value("true"): return .delivered
+        case .value: return .failed(.sessionNotFound)
+        case .denied: return .failed(.automationDenied)
+        case .failed: return .failed(.deliveryFailed)
         }
-        let delivered = result?.booleanValue == true
-        TerminalReplyInjector.log(delivered
-            ? "delivered without taking focus"
-            : "direct delivery declined (no unique terminal) — falling back")
-        return delivered
     }
 }
