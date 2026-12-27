@@ -13,12 +13,12 @@ NotchPill is a personal app on one user's Mac. Judge a risk by what an attacker 
 
 | Threat | Defence that must stay |
 | --- | --- |
-| Another account on this Mac reads or writes signals | The app makes `~/.notchpill` `0700` and its logs `0600` through `PrivateStore`, where it can. See the known gaps |
+| Another account on this Mac reads or writes signals | The app makes `~/.notchpill` `0700` and its diagnostic log `0600` through `PrivateStore`, where it can. The updater's log, `~/Library/Logs/NotchPill/update.log`, is written by a script with default permissions. See the known gaps |
 | A malformed or hostile signal file | Treat every field as untrusted. Request ids become file names, so path characters are removed |
 | A secret appears in agent text | `SecretRedactor` runs on agent messages before display. It matches known shapes, so it is a safety net, not a guarantee. Answer button labels are not redacted |
 | An approval nobody gave | Approvals are off by default. A timeout or unreadable answer becomes `ask`, never `allow` |
 | A reply typed into the wrong window | Deliver straight to the terminal where it supports that. Otherwise paste or type only after the target app comes to the front, and stop if it does not |
-| A tampered update | Trusted GitHub addresses at every redirect, the expected app id and version, a valid signature, and the same signing certificate as the installed app. Ad-hoc signed installs prove no identity, so they do not update themselves |
+| A tampered update | Trusted GitHub addresses at every redirect, the expected app id and version, a valid signature, and the same root certificate as the installed app, compared by hash. That is the root of the signing chain, not the signing certificate itself; they are the same thing only for a self-signed certificate. Ad-hoc signed installs prove no identity, so they do not update themselves |
 
 ## Known gaps
 
