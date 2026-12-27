@@ -13,272 +13,391 @@ private let iTerm = "com.googlecode.iterm2"
 private let cmux = "com.cmuxterm.app"
 private let warp = "dev.warp.Warp-Stable"
 
-@Suite("Which terminal the agent is in")
-struct AgentTerminalLookupTests {
-    private func find(directory: String? = "/one", agent: String? = "claude-code",
-                      cwds: [Int32: String], ttys: [Int32: String]) -> AgentTerminalLookup {
-        let table = cwds.keys.sorted().map {
-            AgentSessionLocator.Entry(pid: $0, ppid: 1, args: "/opt/homebrew/bin/claude")
+private let started = "Sun Dec 27 03:36:09 2026"
+private let socket = "/private/tmp/tmux-501/work"
+
+private func origin(tmux: Bool = false, cmuxSurface: String? = nil) -> AgentOrigin {
+    AgentOrigin(pid: 42, started: started, tmuxSocket: tmux ? socket : nil,
+                tmuxPane: tmux ? "%3" : nil, cmuxSurface: cmuxSurface)
+}
+
+/// A pretend Mac: one agent on ttys003, one front window, and a log of what was
+/// done to them.
+@MainActor
+private final class FakeDesktop {
+    var front: String? = "com.apple.Safari"
+    /// What `ps` says about the agent.
+    var agent: String? = "\(started) S+ ttys003"
+    var selectedSession = "/dev/ttys003"
+    var host: String? = cmux
+    var clipboard: TerminalReplyInjector.ClipboardContents = [["public.png": Data([1, 2, 3])]]
+    var version = 1
+    var focusable = true
+    /// tmux answers by command name; nil is a failure.
+    var tmuxAnswers: [String: String?] = ["#{pane_tty}": "/dev/ttys003\n", "#{pane_in_mode}": "0\n"]
+    /// Overrides for a script holding this text.
+    var scripts: [(contains: String, result: TerminalScriptResult)] = []
+    var log: [String] = []
+    /// Runs as a step happens, to change something at that moment.
+    var on: [String: () -> Void] = [:]
+
+    private func note(_ step: String) { log.append(step); on[step]?() }
+
+    var effects: TerminalReplyInjector.Effects {
+        var fx = TerminalReplyInjector.Effects()
+        fx.frontmost = { self.front }
+        fx.activate = { app in if self.focusable { self.front = app }; self.note("activate \(app)") }
+        fx.clipboard = { self.clipboard }
+        fx.clipboardVersion = { self.version }
+        fx.setClipboard = { text in
+            self.clipboard = [["text": Data(text.utf8)]]; self.version += 1; self.note("copy")
         }
-        return .find(directory: directory, agent: agent, in: table,
-                     workingDirectory: { cwds[$0] }, controllingTTY: { ttys[$0] })
+        fx.restoreClipboard = { self.clipboard = $0; self.version += 1; self.note("restore") }
+        fx.pressPaste = { self.note("paste") }
+        fx.type = { self.note("type \($0)") }
+        fx.pressReturn = { self.note("return") }
+        fx.sleep = { _ in self.on["sleep"]?() }
+        fx.process = { _ in self.agent }
+        fx.hostApp = { _ in self.host }
+        fx.tmux = { arguments, input in
+            #expect(arguments.starts(with: ["-S", socket]))
+            let command = arguments.dropFirst(2).joined(separator: " ")
+            self.note("tmux " + command + (input.map { " <" + String(decoding: $0, as: UTF8.self) } ?? ""))
+            if let key = self.tmuxAnswers.keys.first(where: { command.contains($0) }) { return self.tmuxAnswers[key]! }
+            return ""
+        }
+        fx.script = { source in
+            if let match = self.scripts.first(where: { source.contains($0.contains) }) { return match.result }
+            if source.contains("to return ") {
+                self.on["front session"]?()
+                return .value(self.selectedSession)
+            }
+            if source.contains("return id of cmuxTerminal") { return .value("T1") }
+            self.log.append("script")
+            return .value("true")
+        }
+        return fx
     }
 
-    @Test func theAgentInTheDirectory() {
-        #expect(find(cwds: [1: "/one", 2: "/two"], ttys: [1: "/dev/ttys1", 2: "/dev/ttys2"])
-                == .found(tty: "/dev/ttys1"))
+    func deliver(_ text: String = "yes", to bundleId: String = terminal, delivery: TerminalReplyInjector.Delivery = .keystrokes,
+                 appendReturn: Bool = true, returnFocus: Bool = false,
+                 origin: AgentOrigin? = origin()) async -> ReplyError? {
+        await TerminalReplyInjector.deliver(text: text, bundleId: bundleId, appendReturn: appendReturn,
+                                            delivery: delivery, returnFocus: returnFocus,
+                                            origin: origin, effects: effects)
     }
 
-    @Test func helpersOnOneTerminalAreOneAgent() {
-        #expect(find(cwds: [1: "/one", 2: "/one"], ttys: [1: "/dev/ttys1", 2: "/dev/ttys1"])
-                == .found(tty: "/dev/ttys1"))
+    /// Nothing reached any app.
+    var untouched: Bool {
+        !log.contains { $0.hasPrefix("type") || $0 == "paste" || $0 == "return" || $0 == "script"
+            || $0.contains("send-keys") || $0.contains("paste-buffer") }
+    }
+}
+
+@Suite("Is it still the same agent")
+struct AgentPresenceTests {
+    @Test func theAgentInFront() {
+        #expect(origin().presence(in: "Sun Dec 27 03:36:09 2026     S+   ttys003\n") == .present(tty: "/dev/ttys003"))
     }
 
-    @Test func twoInOneDirectoryIsAGuess() {
-        #expect(find(cwds: [1: "/one", 2: "/one"], ttys: [1: "/dev/ttys1", 2: "/dev/ttys2"]) == .ambiguous)
-        #expect(find(directory: nil, cwds: [1: "/one", 2: "/two"],
-                     ttys: [1: "/dev/ttys1", 2: "/dev/ttys2"]) == .ambiguous)
+    @Test func anAgentWithoutATerminal() {
+        #expect(origin().presence(in: "\(started) Ss ??") == .present(tty: nil))
     }
 
-    @Test func aLoneAgentElsewhereIsOnlyProbable() {
-        #expect(find(cwds: [1: "/two"], ttys: [1: "/dev/ttys1"]) == .onlyOne(tty: "/dev/ttys1"))
-        #expect(find(cwds: [1: "/two", 2: "/three"],
-                     ttys: [1: "/dev/ttys1", 2: "/dev/ttys2"]) == .ambiguous)
+    @Test(arguments: [
+        nil, "", "garbage",
+        "Sun Dec 27 03:36:10 2026 S+ ttys003",  // the id now belongs to another process
+        "Sun Dec 27 03:36:09 2026 T ttys003",   // stopped: the shell would run the reply
+        "Sun Dec 27 03:36:09 2026 Z+ ttys003",
+    ])
+    func otherwiseItIsGone(output: String?) {
+        #expect(origin().presence(in: output) == .gone)
     }
 
-    @Test func anAgentWithoutATerminalDoesNotCount() {
-        #expect(find(cwds: [1: "/one"], ttys: [:]) == .notRunning)
-        #expect(find(cwds: [:], ttys: [:]) == .notRunning)
-    }
-
-    @Test func anUnfamiliarAgent() {
-        #expect(find(agent: "something-new", cwds: [1: "/one"], ttys: [1: "/dev/ttys1"]) == .unknownAgent)
+    @MainActor @Test func thisProcessIsFoundWithRealPs() async throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let effects = TerminalReplyInjector.Effects()
+        let output = try #require(await effects.process(pid))
+        let words = output.split(whereSeparator: \.isWhitespace).map(String.init)
+        #expect(words.count == 7)
+        let me = AgentOrigin(pid: pid, started: words.prefix(5).joined(separator: " "))
+        // Whether tests own a terminal depends on how they were started.
+        if words.last == "??" { #expect(me.presence(in: output) == .present(tty: nil)) }
     }
 }
 
 @MainActor
 @Suite("Finding the exact session")
 struct TerminalSessionTargetTests {
-    private func resolve(_ bundleId: String, paneId: String? = nil, _ lookup: AgentTerminalLookup,
-                         script: @escaping TerminalSessionTarget.Script = { _ in .value("") },
-                         panes: String? = nil) -> Result<TerminalSessionTarget, ReplyError> {
-        TerminalSessionTarget.resolve(bundleId: bundleId, paneId: paneId, directory: "/one",
-                                      lookup: lookup, script: script, tmux: { _ in panes })
+    private func resolve(_ bundleId: String, _ origin: AgentOrigin?,
+                         _ desktop: FakeDesktop? = nil) async -> Result<TerminalSessionTarget, ReplyError> {
+        await TerminalSessionTarget.resolve(bundleId: bundleId, origin: origin,
+                                            effects: (desktop ?? FakeDesktop()).effects)
     }
 
-    @Test func terminalAndITermUseTheAgentsTTY() {
+    @Test func terminalAndITermUseTheAgentsTTY() async {
         for app in [terminal, iTerm] {
-            #expect(resolve(app, .found(tty: "/dev/ttys1"))
-                    == .success(.tty(bundleId: app, tty: "/dev/ttys1")))
+            #expect(await resolve(app, origin()) == .success(.tty(bundleId: app, tty: "/dev/ttys003")))
         }
     }
 
-    @Test func refusesWhenItWouldBeAGuess() {
-        for app in [terminal, iTerm, cmux] {
-            #expect(resolve(app, .ambiguous, script: { _ in .value("T1") }) == .failure(.sessionNotFound))
-            // The tab now holds a shell: a reply would run as a command.
-            #expect(resolve(app, .notRunning, script: { _ in .value("T1") }) == .failure(.sessionNotFound))
+    @Test func withoutAnOriginATerminalIsRefused() async {
+        for app in [terminal, iTerm, cmux] { #expect(await resolve(app, nil) == .failure(.sessionNotFound)) }
+        #expect(await resolve(warp, nil) == .success(.app))
+    }
+
+    @Test func aReplacedAgentIsRefusedInEveryApp() async {
+        let desktop = FakeDesktop()
+        desktop.agent = "Sun Dec 27 04:00:00 2026 S+ ttys003"
+        for app in [terminal, iTerm, cmux, warp] {
+            #expect(await resolve(app, origin(tmux: true, cmuxSurface: "T1"), desktop) == .failure(.sessionNotFound))
         }
     }
 
-    @Test func aProbableAgentCountsOnlyInTheSoleSession() {
-        #expect(resolve(terminal, .onlyOne(tty: "/dev/ttys1"), script: { _ in .value("/dev/ttys1") })
-                == .success(.tty(bundleId: terminal, tty: "/dev/ttys1")))
-        #expect(resolve(terminal, .onlyOne(tty: "/dev/ttys1"), script: { _ in .value("/dev/ttys9") })
-                == .failure(.sessionNotFound))
-        #expect(resolve(terminal, .onlyOne(tty: "/dev/ttys1")) == .failure(.sessionNotFound))
+    @Test func cmuxNeedsItsOwnIdAndToHostTheAgent() async {
+        #expect(await resolve(cmux, origin(cmuxSurface: "T1")) == .success(.cmux(terminalId: "T1")))
+        #expect(await resolve(cmux, origin()) == .failure(.sessionNotFound))
+        let elsewhere = FakeDesktop()
+        elsewhere.host = terminal
+        #expect(await resolve(cmux, origin(cmuxSurface: "T1"), elsewhere) == .failure(.sessionNotFound))
+        let closed = FakeDesktop()
+        closed.scripts = [("return id of cmuxTerminal", .value(""))]
+        #expect(await resolve(cmux, origin(cmuxSurface: "T1"), closed) == .failure(.sessionNotFound))
     }
 
-    @Test func aNamedCmuxPaneIsNeverReplacedByAnother() {
-        var asked: [String] = []
-        let result = resolve(cmux, paneId: "P1", .found(tty: "/dev/ttys1")) { asked.append($0); return .value("") }
-        #expect(result == .failure(.sessionNotFound))
-        #expect(asked.count == 1)
-        #expect(asked[0].contains(#"id of cmuxTerminal is "P1""#))
-        #expect(!asked[0].contains("item 1 of everyId"))
-        #expect(resolve(cmux, paneId: "P1", .ambiguous, script: { _ in .value("P1") })
-                == .success(.cmux(terminalId: "P1")))
-    }
-
-    @Test func cmuxLooksAtEverySplit() {
-        let script = TerminalSessionTarget.cmuxLocateScript(directory: #"/a"b"#)
-        #expect(script.contains("terminals of cmuxTab"))
-        #expect(!script.contains("focused terminal"))
-        #expect(script.contains(#"working directory of cmuxTerminal is "/a\"b""#))
-    }
-
-    @Test func aTmuxPaneIsAddressedDirectly() {
-        let panes = "/dev/ttys10 %4\n/dev/ttys1 %3\n"
-        for app in [terminal, iTerm, cmux] {
-            #expect(resolve(app, .found(tty: "/dev/ttys1"), panes: panes) == .success(.tmux(paneId: "%3")))
+    @Test func aTmuxPaneIsUsedInAnyApp() async {
+        for app in [terminal, cmux, warp] {
+            #expect(await resolve(app, origin(tmux: true)) == .success(.tmux(socket: socket, paneId: "%3")))
         }
-        #expect(resolve(terminal, .found(tty: "/dev/ttys7"), panes: panes)
-                == .success(.tty(bundleId: terminal, tty: "/dev/ttys7")))
     }
 
-    @Test func aRefusedPermissionIsReportedAsThat() {
-        #expect(resolve(cmux, .found(tty: "/dev/ttys1"), script: { _ in .denied }) == .failure(.automationDenied))
-        #expect(resolve(cmux, .found(tty: "/dev/ttys1"), script: { _ in .failed }) == .failure(.sessionNotFound))
-    }
-}
-
-/// Stands in for the Mac: records each step and lets a test move focus.
-@MainActor
-private final class FakeDesktop {
-    var steps: [String] = []
-    var front: String? = "com.apple.Safari"
-    var frontSession = "/dev/ttys9"
-    var clipboard: String? = "old"
-    var lookup = AgentTerminalLookup.found(tty: "/dev/ttys1")
-    var panes = ""
-    var refusesTmux: String?
-    var directResult = TerminalScriptResult.value("true")
-    var focusResult = TerminalScriptResult.value("true")
-    var activates = true
-    var afterTyping: () -> Void = {}
-    var finished: [ReplyError?] = []
-
-    func effects() -> TerminalReplyInjector.Effects {
-        var effects = TerminalReplyInjector.Effects()
-        effects.frontmost = { self.front }
-        effects.activate = { self.steps.append("activate \($0)"); if self.activates { self.front = $0 } }
-        effects.clipboard = { self.clipboard }
-        effects.setClipboard = { self.clipboard = $0 }
-        effects.pressPaste = { self.steps.append("paste \(self.clipboard ?? "")"); self.afterTyping() }
-        effects.type = { self.steps.append("type \($0)"); self.afterTyping() }
-        effects.pressReturn = { self.steps.append("return") }
-        effects.after = { _, body in body() }
-        effects.lookup = { _, _ in self.lookup }
-        effects.tmux = { arguments in
-            if arguments == TerminalSessionTarget.tmuxListArguments { return self.panes }
-            if arguments.first == "display-message" { return "0\n" }
-            if arguments.first == self.refusesTmux { return nil }
-            self.steps.append(arguments.joined(separator: " "))
-            return ""
-        }
-        effects.script = { source in
-            if source.contains("return tty of") { return .value(self.frontSession) }
-            if source.contains("do script") || source.contains("write text") {
-                self.steps.append("direct"); return self.directResult
-            }
-            self.steps.append("focus tab")
-            if self.focusResult == .value("true") { self.frontSession = "/dev/ttys1" }
-            return self.focusResult
-        }
-        return effects
+    @Test func inheritedTmuxVariablesAreIgnored() async {
+        let desktop = FakeDesktop()
+        desktop.tmuxAnswers["#{pane_tty}"] = "/dev/ttys009\n"
+        #expect(await resolve(terminal, origin(tmux: true), desktop)
+            == .success(.tty(bundleId: terminal, tty: "/dev/ttys003")))
+        desktop.tmuxAnswers["#{pane_tty}"] = .some(nil)
+        #expect(await resolve(terminal, origin(tmux: true), desktop) == .failure(.sessionNotFound))
     }
 
-    func send(_ text: String = "1", to app: String = terminal, appendReturn: Bool = true,
-              delivery: TerminalReplyInjector.Delivery) -> ReplyError? {
-        TerminalReplyInjector.deliver(text: text, bundleId: app, appendReturn: appendReturn,
-                                      delivery: delivery, returnFocus: true, directory: "/one",
-                                      agent: "claude-code", paneId: nil, effects: effects(),
-                                      completion: { self.finished.append($0) })
+    @Test func aRefusedPermissionIsReportedAsThat() async {
+        let desktop = FakeDesktop()
+        desktop.scripts = [("return id of cmuxTerminal", .denied)]
+        #expect(await resolve(cmux, origin(cmuxSurface: "T1"), desktop) == .failure(.automationDenied))
     }
 }
 
 @MainActor
 @Suite("Delivering a reply")
 struct ReplyDeliveryTests {
-    private let mac = FakeDesktop()
+    private let desktop = FakeDesktop()
 
-    @Test func aPastedReplyGoesStraightIn() {
-        #expect(mac.send("hello", delivery: .paste) == nil)
-        #expect(mac.steps == ["direct"])
-        #expect(mac.finished == [nil])
+    @Test func aPastedReplyGoesStraightIn() async {
+        #expect(await desktop.deliver(delivery: .paste) == nil)
+        #expect(desktop.log == ["script"])
+        #expect(desktop.front == "com.apple.Safari")
     }
 
-    @Test func aBrokenDirectSendIsNotTriedTwice() {
-        mac.directResult = .failed
-        #expect(mac.send("hello", delivery: .paste) == .deliveryFailed)
-        #expect(mac.steps == ["direct"])
-        #expect(mac.finished.isEmpty)
+    @Test func aBrokenDirectSendIsNotTriedTwice() async {
+        desktop.scripts = [("do script", .failed)]
+        #expect(await desktop.deliver(delivery: .paste) == .deliveryFailed)
+        #expect(desktop.untouched)
     }
 
-    @Test func keysAreTypedInTheExactTab() {
-        #expect(mac.send(delivery: .keystrokes) == nil)
-        #expect(mac.steps == ["focus tab", "activate \(terminal)", "type 1", "return", "activate com.apple.Safari"])
-        #expect(mac.finished == [nil])
-        #expect(mac.clipboard == "old")
+    @Test func keysAreTypedInTheExactTab() async {
+        #expect(await desktop.deliver() == nil)
+        #expect(desktop.log == ["script", "activate \(terminal)", "type yes", "return"])
     }
 
-    @Test func textAScriptCannotCarryIsPastedInTheExactTab() {
-        #expect(mac.send("two\nlines", delivery: .paste) == nil)
-        #expect(mac.steps == ["focus tab", "activate \(terminal)", "paste two\nlines", "return",
-                              "activate com.apple.Safari"])
-        #expect(mac.clipboard == "old")
+    @Test func nothingIsTypedWhenTheAgentIsGone() async {
+        desktop.agent = nil
+        for app in [terminal, warp] {
+            for delivery in [TerminalReplyInjector.Delivery.paste, .keystrokes] {
+                #expect(await desktop.deliver(to: app, delivery: delivery) == .sessionNotFound)
+            }
+        }
+        #expect(desktop.untouched)
     }
 
-    @Test func nothingIsTypedWhenTheTabIsUncertain() {
-        mac.lookup = .ambiguous
-        #expect(mac.send(delivery: .keystrokes) == .sessionNotFound)
-        mac.lookup = .found(tty: "/dev/ttys1")
-        mac.focusResult = .value("false")
-        #expect(mac.send(delivery: .keystrokes) == .sessionNotFound)
-        mac.focusResult = .denied
-        #expect(mac.send(delivery: .keystrokes) == .automationDenied)
-        #expect(mac.steps == ["focus tab", "focus tab"])
+    @Test func nothingIsTypedWhenTheAgentQuitsDuringTheSwitch() async {
+        desktop.on["activate \(terminal)"] = { self.desktop.agent = nil }
+        #expect(await desktop.deliver() == .sessionNotFound)
+        #expect(!desktop.log.contains("type yes"))
     }
 
-    @Test func nothingIsTypedIfAnotherAppStaysInFront() {
-        mac.activates = false
-        #expect(mac.send(delivery: .keystrokes) == nil)
-        #expect(mac.finished == [.focusTimeout])
-        #expect(!mac.steps.contains("type 1"))
+    @Test func nothingIsTypedInAnotherTab() async {
+        desktop.selectedSession = "/dev/ttys008"
+        #expect(await desktop.deliver() == .focusTimeout)
+        #expect(!desktop.log.contains("type yes"))
     }
 
-    @Test func noReturnAfterSwitchingApp() {
-        mac.afterTyping = { mac.front = "com.apple.finder" }
-        #expect(mac.send("two\nlines", delivery: .paste) == nil)
-        #expect(mac.finished == [.focusLostBeforeReturn])
-        #expect(!mac.steps.contains("return"))
-        #expect(mac.clipboard == "old")
-        // The user moved on, so they are not pulled back.
-        #expect(mac.front == "com.apple.finder")
+    @Test func nothingIsTypedIfAnotherAppStaysInFront() async {
+        desktop.focusable = false
+        #expect(await desktop.deliver() == .focusTimeout)
+        #expect(!desktop.log.contains("type yes"))
     }
 
-    @Test func noReturnAfterSwitchingTab() {
-        mac.afterTyping = { mac.frontSession = "/dev/ttys9" }
-        #expect(mac.send(delivery: .keystrokes) == nil)
-        #expect(mac.finished == [.focusLostBeforeReturn])
-        #expect(!mac.steps.contains("return"))
+    /// The app is checked after the slower tab check, not before it.
+    @Test func anAppSwitchDuringTheTabCheckIsSeen() async {
+        desktop.on["front session"] = { self.desktop.front = "com.apple.Safari" }
+        #expect(await desktop.deliver() == .focusTimeout)
+        #expect(!desktop.log.contains("type yes"))
     }
 
-    @Test func losingFocusDoesNotMatterWithoutAReturn() {
-        mac.afterTyping = { mac.front = "com.apple.finder" }
-        #expect(mac.send(appendReturn: false, delivery: .keystrokes) == nil)
-        #expect(mac.finished == [nil])
+    @Test func noReturnAfterSwitchingApp() async {
+        desktop.on["type yes"] = {
+            self.desktop.on["front session"] = { self.desktop.front = "com.apple.Safari" }
+        }
+        #expect(await desktop.deliver(returnFocus: true) == .focusLostBeforeReturn)
+        #expect(!desktop.log.contains("return"))
+        #expect(desktop.front == "com.apple.Safari")
     }
 
-    @Test func otherAppsAreCheckedByAppOnly() {
-        #expect(mac.send(to: warp, delivery: .keystrokes) == nil)
-        #expect(mac.steps == ["activate \(warp)", "type 1", "return", "activate com.apple.Safari"])
-        mac.steps = []
-        mac.afterTyping = { mac.front = "com.apple.finder" }
-        #expect(mac.send(to: warp, delivery: .keystrokes) == nil)
-        #expect(!mac.steps.contains("return"))
+    @Test func noReturnAfterSwitchingTab() async {
+        desktop.on["type yes"] = { self.desktop.selectedSession = "/dev/ttys008" }
+        #expect(await desktop.deliver() == .focusLostBeforeReturn)
+        #expect(!desktop.log.contains("return"))
     }
 
-    @Test func tmuxNeedsNoFocus() {
-        mac.panes = "/dev/ttys1 %3"
-        #expect(mac.send(delivery: .keystrokes) == nil)
-        #expect(mac.steps == ["send-keys -t %3 -l -- 1", "send-keys -t %3 Enter"])
-        mac.steps = []
-        #expect(mac.send("a\nb", delivery: .paste) == nil)
-        #expect(mac.steps == ["set-buffer -b notchpill-reply -- a\nb",
-                              "paste-buffer -p -d -b notchpill-reply -t %3", "send-keys -t %3 Enter"])
-        #expect(mac.finished == [nil, nil])
-        mac.refusesTmux = "paste-buffer"
-        #expect(mac.send("x", delivery: .paste) == .deliveryFailed)
+    @Test func noReturnAfterTheAgentQuits() async {
+        desktop.on["type yes"] = { self.desktop.agent = nil }
+        #expect(await desktop.deliver() == .deliveryFailed)
+        #expect(!desktop.log.contains("return"))
     }
 
-    @Test func tmuxKeepsATrailingSemicolon() {
-        #expect(TerminalReplyInjector.tmuxArguments(text: "done;", pane: "%3", delivery: .keystrokes)
-                == [["send-keys", "-t", "%3", "-l", "--", #"done\;"#]])
+    @Test func otherAppsAreCheckedByAppOnly() async {
+        #expect(await desktop.deliver(to: warp, delivery: .paste, origin: nil) == nil)
+        #expect(desktop.log == ["activate \(warp)", "copy", "paste", "return", "restore"])
+    }
+
+    @Test func theClipboardComesBackWhateverItHeld() async {
+        let before = desktop.clipboard
+        #expect(await desktop.deliver(to: warp, delivery: .paste) == nil)
+        #expect(desktop.clipboard == before)
+    }
+
+    @Test func aFreshCopyIsKept() async {
+        desktop.on["return"] = {
+            self.desktop.clipboard = [["text": Data("mine".utf8)]]; self.desktop.version += 1
+        }
+        #expect(await desktop.deliver(to: warp, delivery: .paste) == nil)
+        #expect(desktop.clipboard == [["text": Data("mine".utf8)]])
+    }
+
+    @Test func focusGoesBackOnlyFromTheTarget() async {
+        #expect(await desktop.deliver(returnFocus: true) == nil)
+        #expect(desktop.front == "com.apple.Safari")
+        desktop.on["return"] = { self.desktop.front = "com.apple.Notes" }
+        #expect(await desktop.deliver(returnFocus: true) == nil)
+        #expect(desktop.front == "com.apple.Notes")
+    }
+
+    @Test func tmuxNeedsNoFocus() async {
+        #expect(await desktop.deliver(to: warp, delivery: .paste, origin: origin(tmux: true)) == nil)
+        #expect(desktop.log.suffix(3) == [
+            "tmux load-buffer -b notchpill-reply - <yes",
+            "tmux paste-buffer -p -d -b notchpill-reply -t %3",
+            "tmux send-keys -t %3 Enter",
+        ])
+        #expect(desktop.front == "com.apple.Safari")
+    }
+
+    @Test func tmuxLeavesScrollbackFirstAndKeepsATrailingSemicolon() async {
+        desktop.tmuxAnswers["#{pane_in_mode}"] = "1\n"
+        #expect(await desktop.deliver("ls;", appendReturn: false, origin: origin(tmux: true)) == nil)
+        #expect(desktop.log.suffix(2) == ["tmux send-keys -t %3 -X cancel", "tmux send-keys -t %3 -l -- ls\\;"])
+    }
+
+    @Test func aFailedTmuxPasteLeavesNoBuffer() async {
+        desktop.tmuxAnswers["paste-buffer"] = .some(nil)
+        #expect(await desktop.deliver(delivery: .paste, origin: origin(tmux: true)) == .deliveryFailed)
+        #expect(desktop.log.last == "tmux delete-buffer -b notchpill-reply")
+    }
+
+    @Test func noTmuxReturnAfterTheAgentQuits() async {
+        desktop.on["tmux paste-buffer -p -d -b notchpill-reply -t %3"] = { self.desktop.agent = nil }
+        #expect(await desktop.deliver(delivery: .paste, origin: origin(tmux: true)) == .deliveryFailed)
+        #expect(!desktop.log.contains { $0.contains("Enter") })
     }
 }
 
-/// Runs the real hook against a temporary home, answering its request.
+@Suite("Where an alert came from")
+struct AlertOriginTests {
+    private func alert(at time: Double?, pid: Int32) -> DevReadyAlert {
+        DevReadyAlert(id: "\(pid)", title: "p", bundleId: "app.\(pid)", createdAt: time, agentMessage: "from \(pid)",
+                      origin: AgentOrigin(pid: pid, started: started))
+    }
+
+    @Test func foldingKeepsTheNewestAgentWithItsMessage() {
+        for folded in [alert(at: 1, pid: 1).folding(alert(at: 2, pid: 2)),
+                       alert(at: 2, pid: 2).folding(alert(at: 1, pid: 1))] {
+            #expect(folded.origin?.pid == 2)
+            #expect(folded.bundleId == "app.2")
+            #expect(folded.agentMessage == "from 2")
+        }
+    }
+
+    @Test func aMalformedOriginDoesNotLoseTheAlert() throws {
+        let decoded = try JSONDecoder().decode(DevReadyAlert.self, from: Data(#"{"id":"a","title":"t","origin":{"pid":"x"}}"#.utf8))
+        #expect(decoded.origin == nil)
+    }
+
+    /// Runs the real hook under a stand-in program called `claude`.
+    @Test func theHookRecordsItsAgent() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("notchpill-origin-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let state = home.appendingPathComponent(".notchpill")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        // Left readable by an older version.
+        let stamp = state.appendingPathComponent(".last-notify").path
+        #expect(FileManager.default.createFile(atPath: stamp, contents: Data("0".utf8), attributes: [.posixPermissions: 0o644]))
+        let agent = home.appendingPathComponent("claude")
+        try Data("#!/bin/bash\n/bin/bash \"$1\" Stop <<< '{\"session_id\":\"s\",\"cwd\":\"/tmp\"}'\necho $$\n".utf8).write(to: agent)
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        // `exec -a` names the process, as a real agent's binary would.
+        process.arguments = ["-c", "exec -a claude /bin/bash \"$0\" \"$1\"", agent.path,
+                             repositoryFile("Scripts/claude-code-notify.sh").path]
+        process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin",
+                               "TMUX": "\(socket),123,0", "TMUX_PANE": "%3", "CMUX_SURFACE_ID": "T1"]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let pid = Int32(String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines))
+        process.waitUntilExit()
+
+        let signals = try FileManager.default.contentsOfDirectory(
+            at: state.appendingPathComponent("signals"), includingPropertiesForKeys: nil)
+        let alert = try JSONDecoder().decode(DevReadyAlert.self, from: Data(contentsOf: #require(signals.first)))
+        let found = try #require(alert.origin)
+        #expect(found.pid == pid)
+        #expect(found.started.split(separator: " ").count == 5)
+        #expect(found.tmuxSocket == socket && found.tmuxPane == "%3" && found.cmuxSurface == "T1")
+        let mode = try FileManager.default.attributesOfItem(atPath: stamp)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o600)
+    }
+}
+
+@Suite("Feeding a command")
+struct ProcessInputTests {
+    @Test func inputArrivesWhole() async throws {
+        let input = Data(repeating: 65, count: 300_000)
+        let result = try await ProcessRunner.run(executableURL: URL(fileURLWithPath: "/bin/cat"), arguments: [], input: input)
+        #expect(result.stdout == input)
+    }
+
+    @Test func aCommandThatIgnoresItIsFine() async throws {
+        _ = try await ProcessRunner.run(executableURL: URL(fileURLWithPath: "/usr/bin/true"), arguments: [],
+                                        input: Data(repeating: 65, count: 300_000))
+    }
+
+    @Test func osascriptAnswersThroughStdin() async {
+        #expect(await TerminalScriptResult.run("return \"é\" & 1") == .value("é1"))
+        #expect(await TerminalScriptResult.run("this is not a script") == .failed)
+    }
+}
+
 @Suite("Approval hook")
 struct ApprovalHookTests {
     private func run(answerId: String) throws -> (output: String, home: URL) {

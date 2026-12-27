@@ -132,7 +132,7 @@ enum TerminalDirectDelivery {
 
     @MainActor
     static func send(text: String, to target: TerminalSessionTarget, appendReturn: Bool,
-                     script: TerminalSessionTarget.Script = TerminalScriptResult.run) -> Outcome {
+                     script: TerminalSessionTarget.Script) async -> Outcome {
         let source: String?
         switch target {
         case .cmux(let id):
@@ -141,11 +141,11 @@ enum TerminalDirectDelivery {
             source = terminalScript(text: text, tty: tty, appendReturn: appendReturn)
         case .tty(_, let tty):
             source = iTermScript(text: text, tty: tty, appendReturn: appendReturn)
-        case .tmux:
+        case .app, .tmux:
             source = nil
         }
         guard let source else { return .unsupported }
-        switch script(source) {
+        switch await script(source) {
         case .value("true"): return .delivered
         case .value: return .failed(.sessionNotFound)
         case .denied: return .failed(.automationDenied)

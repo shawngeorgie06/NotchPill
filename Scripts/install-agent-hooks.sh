@@ -41,19 +41,27 @@ backup() {
 }
 
 # Which hooks are ours. Other tools' hooks stay, even ones that mention NotchPill,
-# so a command counts only when all it does is run one of our scripts.
+# so a command counts only when all it does is run one of our scripts. The names
+# under Scripts/ are ordinary ones, so their folder has to be NotchPill's too.
+export OUR_SCRIPTS_DIR="$SCRIPTS"
 export OURS_PY='
 import os, re, shlex
 OUR_SCRIPT = re.compile(
     r"(?:(?:^|/)Scripts/(?:claude-code-notify|claude-code-permission|codex-notify)"
     r"|(?:^|/)notchpill-(?:agent-question|agent-response-question|dev-ready-stop|dev-ready-subagent-stop))\.sh$")
+def is_our_script(path):
+    return OUR_SCRIPT.search(path) is not None and (
+        "notchpill" in path.lower() or os.path.dirname(path) == os.environ.get("OUR_SCRIPTS_DIR"))
 def is_ours(command):
-    if not isinstance(command, str):
+    # The shell would run more than our script for any of these.
+    if not isinstance(command, str) or re.search(r"[\n\r`]|\$\(", command):
         return False
     # Older installs wrote the path without quotes, even when it had spaces.
     plain = re.match(r"(/[^;|&<>\n\"$]*?)(?:\s+[A-Za-z]+)?\s*$", command)
-    if plain and "notchpill" in plain[1].lower() and not re.search(r"\s[-/~]", plain[1]) and OUR_SCRIPT.search(plain[1]):
-        return True
+    if plain and is_our_script(plain[1]) and not re.search(r"\s[-/~.]", plain[1]):
+        # `/bin/echo NotchPill/Scripts/…` runs echo: a program, then an argument.
+        starts = [plain[1][:m.start()] for m in re.finditer(r"\s", plain[1])]
+        return not any(os.path.isfile(start) for start in starts)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -62,7 +70,7 @@ def is_ours(command):
         return False
     if words and os.path.basename(words[0]) in ("bash", "sh", "zsh"):
         words = words[1:]
-    return bool(words) and OUR_SCRIPT.search(words[0]) is not None and (
+    return bool(words) and is_our_script(words[0]) and (
         len(words) == 1 or (len(words) == 2 and words[1].isalpha()))
 '
 # The same scripts, found anywhere in a config. AgentHooks.swift uses this pattern too.
@@ -203,11 +211,12 @@ moved = {}
 for name, groups in events.items():
     place = 0
     for g, (group, handlers) in enumerate(groups):
-        kept = [h for h in handlers if not is_ours(command_of(h))]
+        kept = 0
         for h, handler in enumerate(handlers):
-            handler["drop"] = handler not in kept
+            handler["drop"] = is_ours(command_of(handler))
             if not handler["drop"]:
-                moved[(name, g, h)] = f"{name}:{place}:{kept.index(handler)}"
+                moved[(name, g, h)] = f"{name}:{place}:{kept}"
+                kept += 1
         group["drop"] = bool(handlers) and not kept
         place += not group["drop"]
 
@@ -273,9 +282,8 @@ PY
     warn "  they will NOT run until trusted; see docs/CODEX-HOOK.md"
     return
   fi
-  CODEX="$codex" CONFIG="$config" /usr/bin/python3 - <<'PY'
-import json, os, pathlib, re, subprocess, threading
-exec(os.environ["OURS_PY"])
+  CODEX="$codex" CONFIG="$config" HOOK="$SCRIPTS/codex-notify.sh" /usr/bin/python3 - <<'PY'
+import json, os, pathlib, re, shlex, subprocess, threading
 codex, config = os.environ["CODEX"], pathlib.Path(os.environ["CONFIG"])
 home = str(config.parent)
 env = dict(os.environ); env["CODEX_HOME"] = home
@@ -297,7 +305,9 @@ def read():
 t = threading.Thread(target=read, daemon=True); t.start(); t.join(timeout=60)
 p.kill()
 entries = (result.get("result") or {}).get("data") or []
-hooks = [h for e in entries for h in e.get("hooks", []) if is_ours(h.get("command"))]
+# Trust only the exact commands written above, never one that merely looks like ours.
+written = {f"{shlex.quote(os.environ['HOOK'])} {event}" for event in ("PermissionRequest", "Stop", "SubagentStop")}
+hooks = [h for e in entries for h in e.get("hooks", []) if h.get("command") in written]
 if not hooks:
     print("WARN: Codex did not report any NotchPill hooks — check for warnings via hooks/list")
     raise SystemExit(0)

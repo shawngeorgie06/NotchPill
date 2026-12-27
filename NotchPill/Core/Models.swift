@@ -75,6 +75,18 @@ struct CalendarEvent: Equatable {
 }
 
 /// A transient "task finished" ping from a terminal, IDE, or automation hook.
+/// The process an alert came from, as its hook saw it. A reply goes to this
+/// process or nowhere: a tab outlives its agent, so the tab alone proves nothing.
+struct AgentOrigin: Equatable, Codable, Sendable {
+    var pid: Int32
+    /// `ps -o lstart=` in UTC. Process ids are reused; an id and its start
+    /// time together are not.
+    var started: String
+    var tmuxSocket: String?
+    var tmuxPane: String?
+    var cmuxSurface: String?
+}
+
 struct DevReadyAlert: Equatable, Codable, Identifiable {
     var id: String
     var title: String
@@ -112,6 +124,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// field. Set for finished peeks, where there is no question but there is
     /// still something you are replying *to*.
     var agentMessage: String?
+    /// Where a reply has to go. nil from a hook that doesn't record it.
+    var origin: AgentOrigin?
     /// How many completions this row stands for.
     ///
     /// A session and each of its subagents send their own `finished` signal, so
@@ -251,7 +265,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         requestId: String? = nil,
         permissionPayload: String? = nil,
         agentMessage: String? = nil,
-        titleLines: Int? = nil
+        titleLines: Int? = nil,
+        origin: AgentOrigin? = nil
     ) {
         self.id = id
         self.title = title
@@ -269,13 +284,14 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         self.requestId = Self.normalized(requestId)
         self.permissionPayload = Self.normalized(permissionPayload)
         self.titleLines = titleLines
+        self.origin = origin
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, subtitle, source, agent, bundleId, kind, message, createdAt, sessionId
         case answerSpec = "answers", deliverySpec = "delivery"
         case requestId, permissionPayload = "permission"
-        case groupedCount
+        case groupedCount, origin
     }
 
     /// Blank/whitespace-only ids are the same as absent — the shell writers omit
@@ -310,6 +326,7 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         // Absent in every signal a hook writes and in any history stored before
         // folding existed; both mean "one completion".
         groupedCount = try? c.decode(Int.self, forKey: .groupedCount)
+        origin = try? c.decode(AgentOrigin.self, forKey: .origin)
     }
 
     /// Normalises a JSON `createdAt` (number or numeric string) to epoch seconds.
@@ -695,14 +712,16 @@ extension DevReadyAlert {
 
     /// Folds `other` into this row, keeping this row's identity so anything
     /// already pointing at it — dismissal, pinning, the focus tap — still
-    /// resolves. Carries the newest timestamp so ordering stays honest.
+    /// resolves. Carries the newest timestamp so ordering stays honest, and
+    /// the newest message together with the session that said it, so a reply
+    /// goes to the agent whose words are on screen.
     func folding(_ other: DevReadyAlert) -> DevReadyAlert {
         var merged = self
         merged.groupedCount = completionCount + other.completionCount
-        if let theirs = other.createdAt, theirs > (createdAt ?? 0) {
-            merged.createdAt = theirs
-        }
-        // The newest message is the one worth showing; an older one is history.
+        guard (other.createdAt ?? .infinity) >= (createdAt ?? 0) else { return merged }
+        merged.createdAt = other.createdAt ?? createdAt
+        merged.bundleId = other.bundleId
+        merged.origin = other.origin
         if let message = other.agentMessage, !message.isEmpty {
             merged.agentMessage = message
         }

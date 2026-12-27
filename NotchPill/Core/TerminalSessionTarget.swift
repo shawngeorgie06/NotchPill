@@ -8,139 +8,117 @@ enum TerminalScriptResult: Equatable {
     case denied
     case failed
 
-    @MainActor
-    static func run(_ source: String) -> TerminalScriptResult {
-        var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error {
-            let number = error[NSAppleScript.errorNumber] as? Int
-            TerminalReplyInjector.log("AppleScript failed: \(number.map(String.init) ?? "?")")
-            return number == -1743 ? .denied : .failed
-        }
-        guard let result else { return .failed }
-        switch result.descriptorType {
-        case typeTrue, typeFalse, typeBoolean:
-            return .value(result.booleanValue ? "true" : "false")
-        default:
-            return .value(result.stringValue ?? "")
+    /// Long enough to answer the macOS permission question the first time.
+    private static let timeout: TimeInterval = 20
+
+    /// Runs in a separate process, so a terminal that is slow to answer never
+    /// freezes the notch.
+    static func run(_ source: String) async -> TerminalScriptResult {
+        do {
+            let result = try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
+                arguments: ["-"], input: Data(source.utf8), timeout: timeout)
+            var text = String(decoding: result.stdout, as: UTF8.self)
+            if text.hasSuffix("\n") { text.removeLast() }
+            return .value(text)
+        } catch ProcessRunnerError.nonzeroExit(_, _, let stderr) {
+            let denied = String(decoding: stderr, as: UTF8.self).contains("(-1743)")
+            TerminalReplyInjector.log("AppleScript \(denied ? "denied" : "failed")")
+            return denied ? .denied : .failed
+        } catch {
+            TerminalReplyInjector.log("AppleScript did not finish")
+            return .failed
         }
     }
 }
 
-/// Where the agent's own process is, as far as the process table can say.
-enum AgentTerminalLookup: Equatable {
-    /// The one agent of this kind working in the session's directory.
-    case found(tty: String)
-    /// The only agent of this kind in any terminal, but in another directory.
-    /// Probably the session (agents change directory), not certainly.
-    case onlyOne(tty: String)
-    /// Several could be it, so choosing one would be a guess.
-    case ambiguous
-    /// This kind of agent is in no terminal: the tab now holds something else.
-    case notRunning
-    /// NotchPill does not know what this agent's program is called.
-    case unknownAgent
+extension AgentOrigin {
+    /// Start time, state and terminal of one process.
+    static func processArguments(pid: Int32) -> [String] {
+        ["LC_ALL=C", "TZ=UTC", "/bin/ps", "-o", "lstart=", "-o", "stat=", "-o", "tty=", "-p", String(pid)]
+    }
 
-    static func find(directory: String?, agent: String?,
-                     in table: [AgentSessionLocator.Entry] = AgentSessionLocator.processTable(),
-                     workingDirectory: (Int32) -> String? = AgentSessionLocator.cwd(ofPid:),
-                     controllingTTY: (Int32) -> String? = AgentSessionLocator.controllingTTY(for:))
-        -> AgentTerminalLookup {
-        guard let executable = AgentSessionLocator.executableName(for: agent) else {
-            return .unknownAgent
-        }
-        // An agent with no terminal (run by another app) can't be the target,
-        // and helpers share their parent's tty, so terminals are what we count.
-        let agents = table
-            .filter { AgentSessionLocator.isProcess($0.args, named: executable) }
-            .compactMap { entry in controllingTTY(entry.pid).map { (pid: entry.pid, tty: $0) } }
-        let everywhere = Set(agents.map(\.tty))
-        guard !everywhere.isEmpty else { return .notRunning }
-        guard let directory, !directory.isEmpty else {
-            return everywhere.count == 1 ? .found(tty: everywhere.first!) : .ambiguous
-        }
-        let here = Set(agents.filter { workingDirectory($0.pid) == directory }.map(\.tty))
-        if here.count == 1 { return .found(tty: here.first!) }
-        if here.isEmpty, everywhere.count == 1 { return .onlyOne(tty: everywhere.first!) }
-        return .ambiguous
+    enum Presence: Equatable {
+        /// Exited, replaced by another process, or stopped behind a shell, which
+        /// would run the reply as a command.
+        case gone
+        /// Still there. `tty` is nil for an agent another app runs without one.
+        case present(tty: String?)
+    }
+
+    func presence(in psOutput: String?) -> Presence {
+        // `Sun Dec 27 03:36:09 2026 S+ ttys003`
+        let words = (psOutput ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count == 7, words[0..<5].joined(separator: " ") == started else { return .gone }
+        let (state, tty) = (words[5], words[6])
+        if state.hasPrefix("Z") { return .gone }
+        guard tty != "??" else { return .present(tty: nil) }
+        // `+` marks the foreground job, the one that reads what is typed.
+        guard state.contains("+") else { return .gone }
+        return .present(tty: tty.hasPrefix("/dev/") ? tty : "/dev/" + tty)
     }
 }
 
-/// The exact terminal session a reply belongs to.
+/// The exact place a reply belongs to.
 ///
 /// A reply in the wrong tab can run as a shell command or answer another
-/// agent's prompt, so anything short of one certain match is refused.
+/// agent's prompt, so anything short of the agent's own terminal is refused.
 enum TerminalSessionTarget: Equatable {
+    /// An app that can't tell us about its tabs. Only the app is checked.
+    case app
     /// A Terminal or iTerm session, named by its tty.
     case tty(bundleId: String, tty: String)
     /// A cmux terminal, named by its id.
     case cmux(terminalId: String)
     /// A tmux pane. tmux delivers to it by id, whatever window shows it.
-    case tmux(paneId: String)
+    case tmux(socket: String, paneId: String)
 
-    typealias Script = @MainActor (String) -> TerminalScriptResult
-    typealias Tmux = ([String]) -> String?
-
-    /// Runs tmux with the given arguments; nil when it is missing or fails.
-    static let liveTmux: Tmux = { arguments in
-        guard let tmux = TmuxLocator.executable(),
-              let data = ProcessRunner.captureForFocus(tmux, arguments) else { return nil }
-        return String(decoding: data, as: UTF8.self)
-    }
+    typealias Script = @MainActor (String) async -> TerminalScriptResult
 
     @MainActor
-    static func resolve(bundleId: String, paneId: String?, directory: String?,
-                        lookup: AgentTerminalLookup,
-                        script: Script = TerminalScriptResult.run,
-                        tmux: Tmux = liveTmux) -> Result<TerminalSessionTarget, ReplyError> {
-        let paneId = (paneId?.isEmpty == false) ? paneId : nil
+    static func resolve(bundleId: String, origin: AgentOrigin?,
+                        effects: TerminalReplyInjector.Effects) async
+        -> Result<TerminalSessionTarget, ReplyError> {
+        let namesItsTabs = TerminalDirectDelivery.supports(bundleId: bundleId)
+        guard let origin else { return namesItsTabs ? .failure(.sessionNotFound) : .success(.app) }
+        guard case .present(let tty) = origin.presence(in: await effects.process(origin.pid)) else {
+            return .failure(.sessionNotFound)
+        }
 
         // Checked first: every pane in a tmux window shares one terminal tab,
         // so finding the tab would still leave the pane to chance.
-        switch lookup {
-        case .found(let tty), .onlyOne(let tty) where paneId == nil:
-            if let pane = tmuxPane(forTTY: tty, tmux: tmux) { return .success(.tmux(paneId: pane)) }
-        default: break
+        if let tty, let socket = origin.tmuxSocket, socket.hasPrefix("/"),
+           let pane = origin.tmuxPane, isPaneId(pane) {
+            guard let paneTTY = await effects.tmux(
+                ["-S", socket, "display-message", "-p", "-t", pane, "#{pane_tty}"], nil) else {
+                return .failure(.sessionNotFound)
+            }
+            if paneTTY.trimmingCharacters(in: .whitespacesAndNewlines) == tty {
+                return .success(.tmux(socket: socket, paneId: pane))
+            }
+            // Otherwise the variables were inherited by a terminal opened from tmux.
         }
 
-        if bundleId == TerminalDirectDelivery.cmuxBundleId {
-            if let paneId {
-                // cmux named the pane. If it is gone, so is the session.
-                return one(script(cmuxLocateScript(terminalId: paneId))) { .cmux(terminalId: $0) }
-            }
-            switch lookup {
-            case .ambiguous, .notRunning: return .failure(.sessionNotFound)
-            case .onlyOne:
-                return one(script(cmuxLocateScript(directory: nil))) { .cmux(terminalId: $0) }
-            case .found, .unknownAgent:
-                return one(script(cmuxLocateScript(directory: directory))) { .cmux(terminalId: $0) }
-            }
-        }
-
-        switch lookup {
-        case .found(let tty):
+        guard namesItsTabs else { return .success(.app) }
+        guard let tty else { return .failure(.sessionNotFound) }
+        guard bundleId == TerminalDirectDelivery.cmuxBundleId else {
             return .success(.tty(bundleId: bundleId, tty: tty))
-        case .onlyOne(let tty):
-            return one(script(soleSessionScript(bundleId: bundleId))) {
-                $0 == tty ? .tty(bundleId: bundleId, tty: tty) : nil
-            }
-        case .unknownAgent:
-            return one(script(soleSessionScript(bundleId: bundleId))) { .tty(bundleId: bundleId, tty: $0) }
-        case .ambiguous, .notRunning:
-            return .failure(.sessionNotFound)
+        }
+
+        // cmux doesn't tell scripts a terminal's tty, so its own id is used, and
+        // only when the agent really runs under cmux: another terminal opened
+        // from a cmux tab inherits that tab's id.
+        guard let surface = origin.cmuxSurface, !surface.isEmpty,
+              await effects.hostApp(origin.pid) == bundleId else { return .failure(.sessionNotFound) }
+        switch await effects.script(cmuxLocateScript(terminalId: surface)) {
+        case .denied: return .failure(.automationDenied)
+        case .failed, .value(""): return .failure(.sessionNotFound)
+        case .value(let id): return .success(.cmux(terminalId: id))
         }
     }
 
-    private static func one(_ result: TerminalScriptResult,
-                            _ make: (String) -> TerminalSessionTarget?)
-        -> Result<TerminalSessionTarget, ReplyError> {
-        switch result {
-        case .denied: return .failure(.automationDenied)
-        case .failed: return .failure(.sessionNotFound)
-        case .value(let address):
-            guard !address.isEmpty, let target = make(address) else { return .failure(.sessionNotFound) }
-            return .success(target)
-        }
+    private static func isPaneId(_ raw: String) -> Bool {
+        raw.hasPrefix("%") && raw.count > 1 && raw.dropFirst().allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     // MARK: - Focus
@@ -153,101 +131,39 @@ enum TerminalSessionTarget: Equatable {
                 ? AgentSessionLocator.terminalFocusScript(tty: tty)
                 : AgentSessionLocator.iTermFocusScript(tty: tty)
         case .cmux(let id): return AgentSessionLocator.cmuxFocusScript(paneId: id)
-        case .tmux: return nil
+        case .app, .tmux: return nil
         }
     }
 
-    /// Asks the terminal which session would receive a key press right now.
-    var frontSessionScript: String? {
+    /// Asks the terminal which session would receive a key press right now, with
+    /// the answer that means it is this one.
+    var frontSession: (script: String, expected: String)? {
         switch self {
-        case .tty(TerminalDirectDelivery.terminalBundleId, _):
-            return "tell application \"Terminal\" to return tty of selected tab of front window"
-        case .tty:
-            return "tell application \"iTerm2\" to return tty of current session of current window"
-        case .cmux:
-            return "tell application \"cmux\" to return id of focused terminal of selected tab of front window"
-        case .tmux: return nil
+        case .tty(TerminalDirectDelivery.terminalBundleId, let tty):
+            return ("tell application \"Terminal\" to return tty of selected tab of front window", tty)
+        case .tty(_, let tty):
+            return ("tell application \"iTerm2\" to return tty of current session of current window", tty)
+        case .cmux(let id):
+            return ("tell application \"cmux\" to return id of focused terminal of selected tab of front window", id)
+        case .app, .tmux: return nil
         }
-    }
-
-    @MainActor
-    func isInFront(script: Script) -> Bool {
-        guard let source = frontSessionScript else { return false }
-        switch self {
-        case .tty(_, let address), .cmux(let address): return script(source) == .value(address)
-        case .tmux: return false
-        }
-    }
-
-    // MARK: - Finding sessions
-
-    static let tmuxListArguments = ["list-panes", "-a", "-F", "#{pane_tty} #{pane_id}"]
-
-    static func tmuxPane(forTTY tty: String, tmux: Tmux) -> String? {
-        for line in (tmux(tmuxListArguments) ?? "").split(separator: "\n") {
-            let parts = line.split(separator: " ")
-            if parts.count == 2, parts[0] == tty, parts[1].hasPrefix("%") { return String(parts[1]) }
-        }
-        return nil
     }
 
     /// Returns the terminal's id if it still exists, otherwise "".
-    static func cmuxLocateScript(terminalId: String) -> String {
-        cmuxLocateScript(collecting: "id of cmuxTerminal is \"\(TerminalDirectDelivery.escaped(terminalId))\"",
-                         orSole: false)
-    }
-
-    /// Returns the id of the one terminal in `directory`, or of the only
-    /// terminal there is, otherwise "".
     ///
-    /// Every split is looked at, not only each tab's focused one: otherwise an
-    /// agent in an unfocused split is missed and a shell beside it matches.
-    static func cmuxLocateScript(directory: String?) -> String {
-        guard let directory, !directory.isEmpty else { return cmuxLocateScript(collecting: "false", orSole: true) }
-        return cmuxLocateScript(collecting:
-            "working directory of cmuxTerminal is \"\(TerminalDirectDelivery.escaped(directory))\"",
-            orSole: true)
-    }
-
-    private static func cmuxLocateScript(collecting condition: String, orSole: Bool) -> String {
+    /// Every split is looked at, not only each tab's focused one.
+    static func cmuxLocateScript(terminalId: String) -> String {
         """
         tell application "cmux"
-            set everyId to {}
-            set found to {}
             repeat with cmuxWindow in windows
                 repeat with cmuxTab in tabs of cmuxWindow
                     repeat with cmuxTerminal in terminals of cmuxTab
-                        set end of everyId to (id of cmuxTerminal)
-                        try
-                            if \(condition) then set end of found to (id of cmuxTerminal)
-                        end try
+                        if id of cmuxTerminal is "\(TerminalDirectDelivery.escaped(terminalId))" then
+                            return id of cmuxTerminal
+                        end if
                     end repeat
                 end repeat
             end repeat
-            if (count of found) is 1 then return item 1 of found
-        \(orSole ? "    if (count of everyId) is 1 then return item 1 of everyId\n" : "")    return ""
-        end tell
-        """
-    }
-
-    /// Returns the tty of the app's only session, otherwise "".
-    static func soleSessionScript(bundleId: String) -> String {
-        let terminal = bundleId == TerminalDirectDelivery.terminalBundleId
-        return """
-        tell application "\(terminal ? "Terminal" : "iTerm2")"
-            set found to {}
-            repeat with aWindow in windows
-                repeat with aTab in tabs of aWindow
-        \(terminal
-            ? "            set end of found to (tty of aTab)"
-            : """
-                        repeat with aSession in sessions of aTab
-                            set end of found to (tty of aSession)
-                        end repeat
-            """)
-                end repeat
-            end repeat
-            if (count of found) is 1 then return item 1 of found
             return ""
         end tell
         """

@@ -55,5 +55,8 @@ payload = {
 }
 if subtitle:
     payload["subtitle"] = subtitle
-pathlib.Path(path).write_text(json.dumps(payload), encoding="utf-8")
+target = pathlib.Path(path)
+if target.exists():
+    target.chmod(0o600)  # an older version may have left it readable by others
+target.write_text(json.dumps(payload), encoding="utf-8")
 PY

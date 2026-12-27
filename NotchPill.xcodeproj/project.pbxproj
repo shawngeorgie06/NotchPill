@@ -363,7 +363,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSUIElement = YES;
-				INFOPLIST_KEY_NSAppleEventsUsageDescription = "NotchPill uses Apple Events to read now-playing info and control playback in Music and Spotify.";
+				INFOPLIST_KEY_NSAppleEventsUsageDescription = "NotchPill uses Apple Events to control playback in Music and Spotify, and to send your replies to the right tab in your terminal.";
 				INFOPLIST_KEY_NSAccessibilityUsageDescription = "NotchPill listens for keyboard shortcuts while your cursor is over the notch.";
 				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "NotchPill shows your next upcoming event in the notch overlay.";
 				INFOPLIST_KEY_NSCalendarsUsageDescription = "NotchPill shows your next upcoming event in the notch overlay.";
@@ -391,7 +391,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSUIElement = YES;
-				INFOPLIST_KEY_NSAppleEventsUsageDescription = "NotchPill uses Apple Events to read now-playing info and control playback in Music and Spotify.";
+				INFOPLIST_KEY_NSAppleEventsUsageDescription = "NotchPill uses Apple Events to control playback in Music and Spotify, and to send your replies to the right tab in your terminal.";
 				INFOPLIST_KEY_NSAccessibilityUsageDescription = "NotchPill listens for keyboard shortcuts while your cursor is over the notch.";
 				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "NotchPill shows your next upcoming event in the notch overlay.";
 				INFOPLIST_KEY_NSCalendarsUsageDescription = "NotchPill shows your next upcoming event in the notch overlay.";

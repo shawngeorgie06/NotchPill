@@ -16,6 +16,9 @@ set -euo pipefail
 
 EVENT="${1:-Stop}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=notchpill-dedup.sh
+source "$ROOT/Scripts/notchpill-dedup.sh"
+notchpill_find_agent claude
 
 # Claude Code passes hook JSON on stdin (session_id, transcript_path, cwd, …).
 INPUT="$(cat 2>/dev/null || true)"

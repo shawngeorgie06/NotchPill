@@ -17,12 +17,13 @@ NotchPill is a personal app on one user's Mac. Judge a risk by what an attacker 
 | A malformed or hostile signal file | Treat every field as untrusted. Request ids become file names, so path characters are removed |
 | A secret appears in agent text | `SecretRedactor` runs on agent messages before display. It matches known shapes, so it is a safety net, not a guarantee. Answer button labels are not redacted |
 | An approval nobody gave | Approvals are off by default. A timeout or unreadable answer becomes `ask`, never `allow` |
-| A reply typed into the wrong window | In cmux, Terminal, iTerm and tmux, find the agent's exact session first and send nothing when there is no single match. Anywhere else, paste or type only after the target app comes to the front. Check again before pressing Return, and stop if focus has moved. Some apps can't name their tabs: see the known gaps |
+| A reply typed into the wrong window | The hook records which process the agent is. In cmux, Terminal, iTerm and tmux, find that process's own tab or pane first, and send nothing if the process has ended or its tab can't be found. Anywhere else, paste or type only after the target app comes to the front. Check again before pressing Return, and stop if focus has moved. Some apps can't name their tabs: see the known gaps |
 | A tampered update | Trusted GitHub addresses at every redirect, the expected app id and version, a valid signature, and the same root-certificate hash in the new app's signing requirement as in the installed app's. The signing certificate itself is not compared. Ad-hoc signed installs prove no identity, so they do not update themselves |
 
 ## Known gaps
 
 - **Apps that can't name their tabs.** In Warp, VS Code, Cursor and the Codex app, NotchPill can check that the app is in front but not which tab or window is active. A reply can reach a different session there.
+- **A new conversation in the same agent.** The check is on the agent's process. After `/clear` or a resume inside it, a reply to an older peek still goes to that tab.
 
 Do not widen these. Fixing one is welcome; remove it from this list when you do.
 

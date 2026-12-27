@@ -269,8 +269,8 @@ enum UpdateInstaller {
           (
             umask 077
             mkdir -p "$(/usr/bin/dirname "$log")"
+            [ ! -e "$log" ] || /bin/chmod 600 "$log"
             /usr/bin/printf '%s %s\\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$log"
-            /bin/chmod 600 "$log"
           ) 2>/dev/null || true
           /usr/bin/logger -t NotchPill "$1" 2>/dev/null || true
         }
