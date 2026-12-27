@@ -99,16 +99,31 @@ def lines_inside_strings(text):
             first = text.count("\n", 0, token.start())
             inside.update(range(first + 1, first + 1 + token[0].count("\n")))
     return inside
+TOML_ESCAPE = r"\\(?:U([0-9a-fA-F]{8})|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))"
+TOML_SHORT = dict(zip("btnfre\"\\", "\b\t\n\f\r\x1b\"\\"))
 def unquote(quoted):
-    """The value of a one-line string, or None when it is not valid."""
+    """The value of a one-line string, or None when TOML does not allow it."""
+    def value(escape):
+        code = escape[1] or escape[2] or escape[3]
+        return chr(int(code, 16)) if code else TOML_SHORT[escape[4]]
+    text = quoted[1:-1]
+    if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", text):
+        return None
     if quoted[0] != "\"":
-        return quoted[1:-1]
-    def as_json(escape):
-        # The escapes TOML has and JSON does not: \UXXXXXXXX, \xXX and \e.
-        code = escape[1] or escape[2] or (escape[3] and "1b")
-        return json.dumps(chr(int(code, 16)))[1:-1] if code else escape[0]
-    try: return json.loads(re.sub(r"\\(?:U([0-9a-fA-F]{8})|x([0-9a-fA-F]{2})|(e)|.)", as_json, quoted), strict=False)
-    except (ValueError, OverflowError): return None
+        return text
+    try:
+        text = re.sub(TOML_ESCAPE, value, text)
+        text.encode()  # Fails for half of a surrogate pair, which is not a character.
+    except (KeyError, ValueError, OverflowError):
+        return None
+    return text
+def mentions(name, text):
+    """Whether a string in the file could hold this name, escaped or not."""
+    def value(escape):
+        code = int(escape[1] or escape[2] or escape[3] or "0", 16)
+        return chr(code) if 0 < code < 0x110000 else escape[0]
+    joined = re.sub(r"\\[ \t\r]*\n\s*", "", text)  # A long string can break a line this way.
+    return name in text or name in re.sub(TOML_ESCAPE, value, joined)
 '
 # ── Claude Code ───────────────────────────────────────────────────────────────
 # Hooks live in ~/.claude/settings.json. Stop/SubagentStop peek when a turn ends;
@@ -263,7 +278,7 @@ def unknown_line(section):
     return next((l for l in lines if odd_handler_line(l)), None)
 for section in sections:
     if unknown_line(section):
-        if mode == "uninstall" and "codex-notify.sh" not in text:
+        if mode == "uninstall" and not mentions("codex-notify.sh", text):
             raise SystemExit(0)
         raise SystemExit("config.toml writes its hooks in a form this script can't edit — not touching it:\n  "
                          + unknown_line(section).strip()[:100])

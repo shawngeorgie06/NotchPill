@@ -22,7 +22,7 @@ NotchPill is a personal app on one user's Mac. Judge a risk by what an attacker 
 
 ## Known gaps
 
-- **Apps that can't name their tabs.** In Warp, Ghostty, kitty, Alacritty, WezTerm, Hyper, Rio, VS Code, Cursor and the Codex app, NotchPill can check that the app is in front but not which tab or window is active. It also checks that the agent is still running, except for the Cursor and Codex apps' own agents when the hook could not record a process. A reply can reach a different session there.
+- **Apps that can't name their tabs.** In Warp, Ghostty, kitty, Alacritty, WezTerm, Hyper, Rio, VS Code, Cursor and the Codex app, NotchPill can check that the app is in front but not which tab or window is active. It also checks that the agent is still running, except for the Cursor and Codex apps' own agents when the hook could not record a process. A reply can reach a different session there. In the Cursor and Codex apps, the reply is pasted wherever the text cursor is, which can be an open file instead of the chat. NotchPill never presses Return there, so you check the text and send it yourself.
 - **A new conversation in the same agent.** The check is on the agent's process. After `/clear` or a resume inside it, a reply to an older peek still goes to that tab.
 
 Do not widen these. Fixing one is welcome; remove it from this list when you do.
