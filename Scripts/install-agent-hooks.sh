@@ -36,7 +36,7 @@ warn() { printf '  \033[33m!\033[0m %s\n' "$1"; }
 backup() {
   [[ -f "$1" ]] || return 0
   local dest="$1.notchpill-backup-$(date +%Y%m%d%H%M%S)"
-  cp "$1" "$dest"
+  (umask 077; cp "$1" "$dest")  # Readable only by the owner: a config can hold keys.
   echo "$dest"
 }
 
