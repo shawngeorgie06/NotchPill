@@ -25,6 +25,7 @@ enum ProcessRunner {
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL? = nil,
+        input: Data? = nil,
         timeout: TimeInterval = 30,
         outputLimitBytes: Int = defaultOutputLimitBytes
     ) async throws -> ProcessResult {
@@ -32,6 +33,7 @@ enum ProcessRunner {
         let runner = AsyncProcess(executableURL: executableURL,
                                   arguments: arguments,
                                   currentDirectoryURL: currentDirectoryURL,
+                                  input: input,
                                   timeout: timeout,
                                   outputLimitBytes: max(0, outputLimitBytes))
         return try await withTaskCancellationHandler {
@@ -152,6 +154,8 @@ private final class AsyncProcess: @unchecked Sendable {
     private let process = Process()
     private let stdoutPipe = Pipe()
     private let stderrPipe = Pipe()
+    private let input: Data?
+    private let stdinPipe: Pipe?
     private let timeout: TimeInterval
     private let outputLimit: Int
     private let lock = NSLock()
@@ -168,12 +172,15 @@ private final class AsyncProcess: @unchecked Sendable {
     private var timeoutWork: DispatchWorkItem?
     private var signalTarget: ProcessSignalTarget?
 
-    init(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, timeout: TimeInterval, outputLimitBytes: Int) {
+    init(executableURL: URL, arguments: [String], currentDirectoryURL: URL?, input: Data?, timeout: TimeInterval, outputLimitBytes: Int) {
+        self.input = input
+        stdinPipe = input == nil ? nil : Pipe()
         process.executableURL = executableURL
         process.arguments = arguments
         process.currentDirectoryURL = currentDirectoryURL
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+        if let stdinPipe { process.standardInput = stdinPipe }
         self.timeout = max(0.01, timeout)
         outputLimit = outputLimitBytes
     }
@@ -209,6 +216,7 @@ private final class AsyncProcess: @unchecked Sendable {
                 let item = DispatchWorkItem { [weak self] in self?.fail(.timedOut) }
                 timeoutWork = item
                 lock.unlock()
+                writeInput()
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: item)
             } catch {
                 lock.unlock()
@@ -218,6 +226,20 @@ private final class AsyncProcess: @unchecked Sendable {
     }
 
     func cancel() { fail(.cancelled) }
+
+    /// Written off-thread: a child that never reads would block the writer once
+    /// the pipe is full, and the timeout has to be able to end that.
+    private func writeInput() {
+        guard let input, let stdinPipe else { return }
+        try? stdinPipe.fileHandleForReading.close()
+        let handle = stdinPipe.fileHandleForWriting
+        // A child that exits early must cost an error here, not a SIGPIPE.
+        _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? handle.write(contentsOf: input)
+            try? handle.close()
+        }
+    }
 
     private func received(_ data: Data, stdout isStdout: Bool) {
         lock.lock()

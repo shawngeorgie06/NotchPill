@@ -8,6 +8,9 @@
 
 set -euo pipefail
 
+# What is written here can hold commands and prompts: keep it to this user.
+umask 077
+
 SCOPE="${1:-main}"
 input="$(cat)"
 
@@ -19,6 +22,7 @@ fi
 
 pending_dir="${HOME}/.notchpill/pending"
 mkdir -p "${pending_dir}"
+chmod 700 "${HOME}/.notchpill" 2>/dev/null || true
 
 payload_file=""
 if [[ "$SCOPE" == "main" ]]; then

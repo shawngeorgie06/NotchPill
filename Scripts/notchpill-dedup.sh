@@ -20,6 +20,8 @@ notchpill_record_notify() {
   local fp
   fp="$(notchpill_fingerprint "$1" "$2" "${3:-}")"
   mkdir -p "${NOTCHPILL_STATE_DIR}"
+  # An older version may have left these readable by others.
+  chmod 600 "${NOTCHPILL_STATE_DIR}/.last-notify" "${NOTCHPILL_STATE_DIR}/.last-notify-fp" 2>/dev/null || true
   date +%s > "${NOTCHPILL_STATE_DIR}/.last-notify"
   printf '%s' "$fp" > "${NOTCHPILL_STATE_DIR}/.last-notify-fp"
 }
@@ -37,4 +39,30 @@ notchpill_should_skip_notify() {
   fi
   stored="$(cat "${NOTCHPILL_STATE_DIR}/.last-notify-fp" 2>/dev/null || true)"
   [[ "$stored" == "$fp" ]]
+}
+
+# Finds the agent process this hook runs under, by program name, and exports its
+# id as NOTCHPILL_AGENT_PID. NotchPill sends a reply to that process or nowhere,
+# so call this before anything detaches the hook from its agent.
+notchpill_find_agent() {
+  local want="$1" pid="$PPID" comm first second _
+  unset NOTCHPILL_AGENT_PID
+  for _ in 1 2 3 4 5 6 7 8; do
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || return 0
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+    read -r first second _ <<< "$(ps -o args= -p "$pid" 2>/dev/null || true)" || true
+    # An agent installed through npm can run as `node /path/to/claude`, or as the
+    # script inside its package.
+    case "${first##*/}" in node|bun)
+      first="$second"
+      case "$want:$second" in
+        claude:*/@anthropic-ai/claude-code/*|codex:*/@openai/codex/*) first="$want" ;;
+      esac ;;
+    esac
+    if [[ "${comm##*/}" == "$want" || "${first##*/}" == "$want" ]]; then
+      export NOTCHPILL_AGENT_PID="$pid"
+      return 0
+    fi
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  done
 }
