@@ -212,14 +212,16 @@ codex_apply() {
   # Strip our previous hooks and their trust entries before re-adding, so this is
   # idempotent and `--uninstall` is just the strip.
   MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" BACKUP="$b" /usr/bin/python3 - <<'PY' || { failed "Codex — $config was left as it was"; return 0; }
-import json, os, pathlib, re, shlex, shutil
+import json, os, pathlib, re, shlex
 exec(os.environ["OURS_PY"])
 config = pathlib.Path(os.environ["CONFIG"])
 hook, mode = os.environ["HOOK"], os.environ["MODE"]
-try:
-    original = config.read_bytes()
-except FileNotFoundError:
-    original = None
+def read_config():
+    try:
+        return config.read_bytes()
+    except FileNotFoundError:
+        return None
+original = read_config()
 text = (original or b"").decode()
 if mode == "uninstall" and not mentions("codex-notify.sh", text):
     raise SystemExit(0)
@@ -447,12 +449,14 @@ new = "\n".join(out).rstrip("\n") + "\n"
 # Our script's name was only in a comment, say: nothing to back up or change.
 if mode == "uninstall" and new == text.rstrip("\n") + "\n":
     raise SystemExit(0)
+if read_config() != original:
+    raise SystemExit("config.toml changed while this ran — not touching it. Run this again.")
 if original is not None:
-    # Readable only by the owner from the start: the config can hold keys.
+    # Readable only by the owner, whatever the config allows: it can hold keys, and the
+    # config may be a link to a file in a folder that keeps others out.
     backup = os.open(os.environ["BACKUP"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with open(backup, "wb") as file:
         file.write(original)
-    shutil.copymode(config, os.environ["BACKUP"])
 config.write_text(new)
 PY
 
