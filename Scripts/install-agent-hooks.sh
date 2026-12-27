@@ -218,6 +218,8 @@ hook, mode = os.environ["HOOK"], os.environ["MODE"]
 if mode == "uninstall" and not config.exists():
     raise SystemExit(0)
 text = config.read_text() if config.exists() else ""
+if mode == "uninstall" and not mentions("codex-notify.sh", text):
+    raise SystemExit(0)
 
 OUR_COMMENTS = {"# >>> NotchPill hooks >>>", "# <<< NotchPill hooks <<<",
                 "# Added by NotchPill's install-agent-hooks.sh. Edit via that script.",
@@ -225,14 +227,21 @@ OUR_COMMENTS = {"# >>> NotchPill hooks >>>", "# <<< NotchPill hooks <<<",
                 "# detaches the notify itself, so a sync hook never delays your turn."}
 
 # One section per table header. "lead" is the comments and blank lines above it.
-class StringLine(str):
+class Line(str):
+    """A line that knows its number, so a message can name it without showing it."""
+    def __new__(cls, line, number):
+        self = super().__new__(cls, line)
+        self.number = number
+        return self
+class StringLine(Line):
     """A line that starts inside a multi-line string: kept as it is, never read."""
 sections, pending = [{"header": "", "lead": [], "body": []}], []
 inside = lines_inside_strings(text)
 for number, line in enumerate(text.split("\n")):
     if number in inside:
-        sections[-1]["body"].append(StringLine(line))
+        sections[-1]["body"].append(StringLine(line, number + 1))
         continue
+    line = Line(line, number + 1)
     if line.strip() in OUR_COMMENTS:
         continue
     if line.lstrip().startswith("["):
@@ -284,6 +293,15 @@ def unknown_line(section):
     return next((l for l in lines if odd_handler_line(l)), None)
 # Codex can't read a file with a string like this in it, so neither do we. Only a line's
 # number is ever shown: the line itself could hold a key or a password.
+def good_long_string(quoted):
+    if not re.fullmatch(r'''"{3}(?:[^\\]|\\.)*?"{3,5}|\x27{3}.*?\x27{3,5}''', quoted, re.S):
+        return False
+    inner = quoted[3:-3].replace("\r\n", "\n")
+    if quoted[0] == '"':
+        # A backslash that ends a line joins it to the next.
+        inner = re.sub(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n", r"\1", inner)
+        # Quotes are fine here, and unquote only looks at what lies between the outer two.
+    return unquote(quoted[0] + inner.replace("\n", "") + quoted[0]) is not None
 def bad_string(text):
     """Where the first string TOML does not allow starts, or None."""
     end = 0
@@ -292,22 +310,29 @@ def bad_string(text):
         if stray:
             return end + stray.start()
         long = token["long"]
-        if (not re.fullmatch(r"""("{3})(?:[^\\]|\\.)*?"{3,5}|'{3}.*?'{3,5}""", long, re.S) if long
+        if (not good_long_string(long) if long
                 else token[0][0] != "#" and unquote(token[0]) is None):
             return token.start()
         end = token.end()
     stray = re.search(r"""["']""", text[end:])
     return end + stray.start() if stray else None
 invalid = bad_string(text)
-odd = next(filter(None, map(unknown_line, sections)), None)
+def orphan_handler():
+    """A handler with no group above it. Adding a group of ours would make the file invalid."""
+    seen = set()
+    for section in sections:
+        m = re.match(r"\s*\[\[\s*hooks\.(\w+)(\.hooks)?\s*\]\]", section["header"])
+        if m and not m[2]:
+            seen.add(m[1])
+        elif m and m[1] not in seen:
+            return section["header"]
+odd = next(filter(None, map(unknown_line, sections)), None) or orphan_handler()
 if invalid is not None or odd:
-    if mode == "uninstall" and not mentions("codex-notify.sh", text):
-        raise SystemExit(0)
     if invalid is not None:
         raise SystemExit("config.toml has text that is not valid TOML — not touching it:\n  line %d"
                          % (text.count("\n", 0, invalid) + 1))
     raise SystemExit("config.toml writes its hooks in a form this script can't edit — not touching it:\n  line %d"
-                     % next(n + 1 for n, line in enumerate(text.split("\n")) if n not in inside and line == odd))
+                     % odd.number)
 
 def command_of(section):
     for line in section["body"]:
@@ -343,18 +368,30 @@ for name, groups in events.items():
         group["drop"] = bool(handlers) and not kept
         place += not group["drop"]
 
-def new_key(key):
-    """The key this trust entry should have now, or None when its hook is gone."""
+def place_of(key):
+    """(event, group, handler) for a key of this config's, or None."""
     path, _, place = key.partition(".toml:")
     m = re.fullmatch(r"(\w+):(\d+):(\d+)", place)
-    if not m or os.path.realpath(path + ".toml") != os.path.realpath(config) or m[1] not in events:
-        return key
-    at = (m[1], int(m[2]), int(m[3]))
+    if m and os.path.realpath(path + ".toml") == os.path.realpath(config) and m[1] in events:
+        return m[1], int(m[2]), int(m[3])
+
+# The places that trust entries are about to move to.
+arriving = set()
+for section in sections:
+    m = re.match(r"\s*\[\s*hooks\.state\." + QUOTED, section["header"])
+    found = [m] if m else []
+    if re.match(r"\s*\[\s*hooks\.state\s*\]", section["header"]):
+        found = filter(None, (re.match(r"\s*" + QUOTED + r"\s*=", line) for line in section["body"]))
+    arriving.update(moved.get(place_of(unquote(m[1]) or "")) for m in found)
+
+def new_key(key):
+    """The key this trust entry should have now, or None when its hook is gone."""
+    at = place_of(key)
     if at in moved:
-        return f"{path}.toml:{moved[at]}"
-    # No hook is there now, perhaps because it is commented out. Its entry is not ours
-    # to remove, unless the place now belongs to a hook that moved.
-    return None if at in removed or "%s:%d:%d" % at in moved.values() else key
+        return key[:key.index(".toml:")] + ".toml:" + moved[at]
+    # No hook is there now, perhaps because it is commented out. Its entry is not ours to
+    # remove, unless another one is moving to the same place: a key can only be there once.
+    return None if at in removed or at and "%s:%d:%d" % at in arriving else key
 
 def rekey(line, m):
     key = unquote(m[1])
