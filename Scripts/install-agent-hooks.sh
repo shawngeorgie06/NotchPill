@@ -206,6 +206,18 @@ codex_binary() {
 codex_apply() {
   local config="$HOME/.codex/config.toml"
   if [[ ! -d "$HOME/.codex" ]]; then skip "Codex not found (~/.codex)"; return; fi
+  # With nothing of ours in the file there is nothing to back up or change.
+  if [[ "$MODE" == "uninstall" ]] && ! CONFIG="$config" /usr/bin/python3 - <<'PY'
+import os, pathlib, re
+exec(os.environ["OURS_PY"])
+config = pathlib.Path(os.environ["CONFIG"])
+found = config.exists() and mentions("codex-notify.sh", config.read_bytes().decode(errors="replace"))
+raise SystemExit(0 if found else 1)
+PY
+  then
+    ok "Codex — no NotchPill hooks in $config"
+    return
+  fi
   local b; b="$(backup "$config")"
 
   # Strip our previous hooks and their trust entries before re-adding, so this is
@@ -215,11 +227,13 @@ import json, os, pathlib, re, shlex
 exec(os.environ["OURS_PY"])
 config = pathlib.Path(os.environ["CONFIG"])
 hook, mode = os.environ["HOOK"], os.environ["MODE"]
-if mode == "uninstall" and not config.exists():
-    raise SystemExit(0)
-text = config.read_text() if config.exists() else ""
-if mode == "uninstall" and not mentions("codex-notify.sh", text):
-    raise SystemExit(0)
+text = config.read_bytes().decode() if config.exists() else ""
+# Reading as text would hide a lone carriage return, which TOML does not allow.
+lone = re.search(r"\r(?!\n)", text)
+if lone:
+    raise SystemExit("config.toml has text that is not valid TOML — not touching it:\n  line %d"
+                     % (text.count("\n", 0, lone.start()) + 1))
+text = text.replace("\r\n", "\n")
 
 OUR_COMMENTS = {"# >>> NotchPill hooks >>>", "# <<< NotchPill hooks <<<",
                 "# Added by NotchPill's install-agent-hooks.sh. Edit via that script.",
@@ -296,12 +310,13 @@ def unknown_line(section):
 def good_long_string(quoted):
     if not re.fullmatch(r'''"{3}(?:[^\\]|\\.)*?"{3,5}|\x27{3}.*?\x27{3,5}''', quoted, re.S):
         return False
-    inner = quoted[3:-3].replace("\r\n", "\n")
+    inner = quoted[3:-3]
     if quoted[0] == '"':
-        # A backslash that ends a line joins it to the next.
-        inner = re.sub(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n", r"\1", inner)
+        # A backslash that ends a line joins it to the next. A space stands in for each line
+        # break below, so an escape cut in half by one is not made whole.
+        inner = re.sub(r"(?<!\\)((?:\\\\)*)\\[ \t]*\n", r"\1 ", inner)
         # Quotes are fine here, and unquote only looks at what lies between the outer two.
-    return unquote(quoted[0] + inner.replace("\n", "") + quoted[0]) is not None
+    return unquote(quoted[0] + inner.replace("\n", " ") + quoted[0]) is not None
 def bad_string(text):
     """Where the first string TOML does not allow starts, or None."""
     end = 0
