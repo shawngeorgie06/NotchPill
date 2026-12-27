@@ -410,8 +410,9 @@ struct AlertOriginTests {
         func own(_ bundleId: String?, _ agent: String?) -> Bool {
             DevReadyAlert(id: "a", title: "p", agent: agent, bundleId: bundleId).isFromItsOwnApp
         }
-        #expect(own(cursor, "cursor") && own(cursor, "explore") && own("com.openai.codex", "codex"))
-        for agent in ["claude-code", "codex", "opencode"] { #expect(!own(cursor, agent)) }
+        #expect(own(cursor, "cursor") && own(cursor, "Composer") && own("com.openai.codex", "codex"))
+        for agent in ["claude-code", "codex", "opencode", "amp", "explore", nil] { #expect(!own(cursor, agent)) }
+        for agent in ["cursor", "amp", nil] { #expect(!own("com.openai.codex", agent)) }
         for app in [terminal, "com.microsoft.VSCode", nil] { #expect(!own(app, "claude-code") && !own(app, nil)) }
     }
 

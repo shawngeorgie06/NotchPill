@@ -484,9 +484,10 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         guard let bundleId = bundleId?.trimmingCharacters(in: .whitespaces),
               Self.desktopAgentBundleIds.contains(bundleId) else { return false }
         switch knownAgent {
-        case .claudeCode, .openCode: return false
         case .codex: return bundleId.hasPrefix("com.openai.")
-        case .cursor, nil: return true  // Cursor's sub-agents go by their own names.
+        case .cursor: return !bundleId.hasPrefix("com.openai.")
+        // An agent we don't know could be any program in the app's terminal.
+        case .claudeCode, .openCode, nil: return false
         }
     }
 

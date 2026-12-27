@@ -87,6 +87,22 @@ def is_ours(command):
         words = words[1:]
     return bool(words) and is_our_script(words[0]) and (
         len(words) == 1 or (len(words) == 2 and words[1].isalpha()))
+# TOML strings and comments. Text inside a """ or \x27\x27\x27 string can look like a
+# table or a hook, and is neither.
+TOML_TOKEN = re.compile(r"""(?P<long>"{3}(?:[^\\]|\\.)*?(?:"{3,5}|\Z)|\x27{3}.*?(?:\x27{3,5}|\Z))"""
+                        r"""|"(?:[^"\\\n]|\\[^\n])*"|\x27[^\x27\n]*\x27|#[^\n]*""", re.S)
+def lines_inside_strings(text):
+    """Numbers of the lines that start inside a multi-line string."""
+    inside = set()
+    for token in TOML_TOKEN.finditer(text):
+        if token["long"]:
+            first = text.count("\n", 0, token.start())
+            inside.update(range(first + 1, first + 1 + token[0].count("\n")))
+    return inside
+def unquote(quoted):
+    """The value of a one-line string, or None for an escape JSON does not have."""
+    try: return json.loads(quoted) if quoted[0] == "\"" else quoted[1:-1]
+    except ValueError: return None
 '
 # ── Claude Code ───────────────────────────────────────────────────────────────
 # Hooks live in ~/.claude/settings.json. Stop/SubagentStop peek when a turn ends;
@@ -188,8 +204,14 @@ OUR_COMMENTS = {"# >>> NotchPill hooks >>>", "# <<< NotchPill hooks <<<",
                 "# detaches the notify itself, so a sync hook never delays your turn."}
 
 # One section per table header. "lead" is the comments and blank lines above it.
+class StringLine(str):
+    """A line that starts inside a multi-line string: kept as it is, never read."""
 sections, pending = [{"header": "", "lead": [], "body": []}], []
-for line in text.splitlines():
+inside = lines_inside_strings(text)
+for number, line in enumerate(text.split("\n")):
+    if number in inside:
+        sections[-1]["body"].append(StringLine(line))
+        continue
     if line.strip() in OUR_COMMENTS:
         continue
     if line.lstrip().startswith("["):
@@ -200,9 +222,6 @@ for line in text.splitlines():
         sections[-1]["body"] += pending + [line]; pending = []
 
 QUOTED = r"""("(?:[^"\\]|\\.)*"|'[^']*')"""
-def unquote(quoted):
-    try: return json.loads(quoted) if quoted[0] == '"' else quoted[1:-1]
-    except ValueError: return None
 
 # TOML has other ways to write hooks, such as `hooks = {...}` or `[hooks.Stop]`.
 # Adding ours next to one of those could break the file, or hide a hook of ours in
@@ -215,12 +234,14 @@ COMMAND_KEY = r"""\s*(?:command|"command"|'command')\s*=\s*"""
 COMMAND = re.compile(COMMAND_KEY + QUOTED + r"\s*(?:#.*)?")
 def odd_handler_line(line):
     """Lines that could hold a command `command_of` can't read."""
+    command = COMMAND.fullmatch(line)
     return ('"""' in line or "'''" in line or re.match(r"""\s*"[^"]*\\""", line)
-            or re.match(COMMAND_KEY, line) and not COMMAND.fullmatch(line))
+            or re.match(COMMAND_KEY, line) and (not command or unquote(command[1]) is None))
 STATE = re.compile(r"\s*" + QUOTED + r"\s*=\s*\{.*\}\s*(?:#.*)?")
 def unknown_line(section):
     header = section["header"]
-    lines = [l for l in section["body"] if l.strip() and not l.strip().startswith("#")]
+    lines = [l for l in section["body"] if l.strip() and not l.strip().startswith("#")
+             and not isinstance(l, StringLine)]
     if not header:
         return next((l for l in lines if HOOKS_KEY.match(l)), None)
     if not re.match(r"""\s*\[\[?\s*["']?hooks["']?\s*[.\]]""", header):
@@ -338,6 +359,7 @@ PY
   fi
   CODEX="$codex" CONFIG="$config" HOOK="$SCRIPTS/codex-notify.sh" /usr/bin/python3 - <<'PY' || { failed "Codex — hooks written, but trusting them failed, so they will not run"; return 0; }
 import json, os, pathlib, re, shlex, subprocess, threading
+exec(os.environ["OURS_PY"])
 codex, config = os.environ["CODEX"], pathlib.Path(os.environ["CONFIG"])
 home = str(config.parent)
 env = dict(os.environ); env["CODEX_HOME"] = home
@@ -369,13 +391,17 @@ if not hooks:
 keys = {h["key"] for h in hooks}
 QUOTED = r"""("(?:[^"\\]|\\.)*"|'[^']*')"""
 lines, dropping, in_state = [], False, False
-for line in config.read_text().splitlines():
-    if line.lstrip().startswith("["):
+text = config.read_text()
+inside = lines_inside_strings(text)
+for number, line in enumerate(text.split("\n")):
+    if number in inside:
+        m = None
+    elif line.lstrip().startswith("["):
         m = re.match(r"\s*\[\s*hooks\.state\." + QUOTED, line)
         dropping, in_state = False, bool(re.match(r"\s*\[\s*hooks\.state\s*\]", line))
     else:
         m = in_state and re.match(r"\s*" + QUOTED + r"\s*=", line)
-    ours = bool(m) and (json.loads(m[1]) if m[1][0] == '"' else m[1][1:-1]) in keys
+    ours = bool(m) and unquote(m[1]) in keys
     if ours and not in_state:
         dropping = True
     # A comment under a dropped table may belong to the next one, so it stays.
@@ -474,8 +500,9 @@ text = pathlib.Path(sys.argv[1]).read_text()
 if sys.argv[1].endswith(".json"):
     found = commands(json.loads(text))
 else:
-    found = [json.loads(basic) if basic else literal[1:-1] for basic, literal in re.findall(
-        r"""(?m)^[^#\n]*?\bcommand["']?\s*=\s*(?:("(?:[^"\\]|\\.)*")|('[^']*'))""", text)]
+    text = TOML_TOKEN.sub(lambda token: '""' if token["long"] else token[0], text)
+    found = [unquote(quoted) for quoted in re.findall(
+        r"""(?m)^[^#\n]*?\bcommand["']?\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')""", text)]
 sys.exit(not any(is_ours(command) for command in found))
 PY
 }
