@@ -206,28 +206,18 @@ codex_binary() {
 codex_apply() {
   local config="$HOME/.codex/config.toml"
   if [[ ! -d "$HOME/.codex" ]]; then skip "Codex not found (~/.codex)"; return; fi
-  # With nothing of ours in the file there is nothing to back up or change.
-  if [[ "$MODE" == "uninstall" ]] && ! CONFIG="$config" /usr/bin/python3 - <<'PY'
-import os, pathlib, re
-exec(os.environ["OURS_PY"])
-config = pathlib.Path(os.environ["CONFIG"])
-found = config.exists() and mentions("codex-notify.sh", config.read_bytes().decode(errors="replace"))
-raise SystemExit(0 if found else 1)
-PY
-  then
-    ok "Codex — no NotchPill hooks in $config"
-    return
-  fi
-  local b; b="$(backup "$config")"
+  local b="$config.notchpill-backup-$(date +%Y%m%d%H%M%S)"
 
   # Strip our previous hooks and their trust entries before re-adding, so this is
   # idempotent and `--uninstall` is just the strip.
-  MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" /usr/bin/python3 - <<'PY' || { failed "Codex — $config was left as it was"; return 0; }
-import json, os, pathlib, re, shlex
+  MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" BACKUP="$b" /usr/bin/python3 - <<'PY' || { failed "Codex — $config was left as it was"; return 0; }
+import json, os, pathlib, re, shlex, shutil
 exec(os.environ["OURS_PY"])
 config = pathlib.Path(os.environ["CONFIG"])
 hook, mode = os.environ["HOOK"], os.environ["MODE"]
 text = config.read_bytes().decode() if config.exists() else ""
+if mode == "uninstall" and not mentions("codex-notify.sh", text):
+    raise SystemExit(0)
 # Reading as text would hide a lone carriage return, which TOML does not allow.
 lone = re.search(r"\r(?!\n)", text)
 if lone:
@@ -448,11 +438,18 @@ if mode == "install":
                 'type = "command"', "async = false",
                 "command = " + json.dumps(f"{shlex.quote(hook)} {event}", ensure_ascii=False)]
     out += ["# <<< NotchPill hooks <<<"]
-config.write_text("\n".join(out).rstrip("\n") + "\n")
+new = "\n".join(out).rstrip("\n") + "\n"
+# Our script's name was only in a comment, say: nothing to back up or change.
+if mode == "uninstall" and new == text.rstrip("\n") + "\n":
+    raise SystemExit(0)
+if config.exists():
+    shutil.copy(config, os.environ["BACKUP"])
+config.write_text(new)
 PY
 
   if [[ "$MODE" == "uninstall" ]]; then
-    ok "Codex — hooks removed from $config"
+    if [[ -f "$b" ]]; then ok "Codex — hooks removed from $config"
+    else ok "Codex — no NotchPill hooks in $config"; fi
     return
   fi
 
@@ -519,7 +516,7 @@ for h in hooks:
 config.write_text(out)
 print("trusted %d hook(s)" % len(hooks))
 PY
-  [[ -n "$b" ]] && ok "Codex — $config (backup: $(basename "$b"))" || ok "Codex — $config"
+  [[ -f "$b" ]] && ok "Codex — $config (backup: $(basename "$b"))" || ok "Codex — $config"
   warn "Restart the Codex app so it re-reads config.toml"
 }
 
