@@ -15,7 +15,7 @@ The values live in [`NotchTheme.swift`](../NotchPill/Views/NotchTheme.swift). Us
 
 - Use the `NotchMotion` tokens. A new duration or spring needs a reason.
 - Growing may overshoot slightly. Shrinking never does.
-- Swapping content changes opacity only, so text does not slide around.
+- Swapping content inside a card changes opacity only, so text does not slide around. Moving to another card may shift the arriving card slightly sideways; the leaving card only fades.
 - Follow Reduce Motion everywhere.
 
 ## Checking
