@@ -207,6 +207,7 @@ codex_apply() {
   local config="$HOME/.codex/config.toml"
   if [[ ! -d "$HOME/.codex" ]]; then skip "Codex not found (~/.codex)"; return; fi
   local b="$config.notchpill-backup-$(date +%Y%m%d%H%M%S)"
+  while [[ -e "$b" || -L "$b" ]]; do b="$b-2"; done  # Never an earlier run's backup.
 
   # Strip our previous hooks and their trust entries before re-adding, so this is
   # idempotent and `--uninstall` is just the strip.
@@ -215,7 +216,11 @@ import json, os, pathlib, re, shlex, shutil
 exec(os.environ["OURS_PY"])
 config = pathlib.Path(os.environ["CONFIG"])
 hook, mode = os.environ["HOOK"], os.environ["MODE"]
-text = config.read_bytes().decode() if config.exists() else ""
+try:
+    original = config.read_bytes()
+except FileNotFoundError:
+    original = None
+text = (original or b"").decode()
 if mode == "uninstall" and not mentions("codex-notify.sh", text):
     raise SystemExit(0)
 # Reading as text would hide a lone carriage return, which TOML does not allow.
@@ -442,8 +447,12 @@ new = "\n".join(out).rstrip("\n") + "\n"
 # Our script's name was only in a comment, say: nothing to back up or change.
 if mode == "uninstall" and new == text.rstrip("\n") + "\n":
     raise SystemExit(0)
-if config.exists():
-    shutil.copy(config, os.environ["BACKUP"])
+if original is not None:
+    # Readable only by the owner from the start: the config can hold keys.
+    backup = os.open(os.environ["BACKUP"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(backup, "wb") as file:
+        file.write(original)
+    shutil.copymode(config, os.environ["BACKUP"])
 config.write_text(new)
 PY
 
