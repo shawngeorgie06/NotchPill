@@ -33,10 +33,19 @@ ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; }
 skip() { printf '  \033[90m–\033[0m %s\n' "$1"; }
 warn() { printf '  \033[33m!\033[0m %s\n' "$1"; }
 
+# A name no earlier backup has, even one made in the same second.
+backup_name() {
+  local dest="$1.notchpill-backup-$(date +%Y%m%d%H%M%S)"
+  while [[ -e "$dest" || -L "$dest" ]]; do dest="$dest-2"; done
+  echo "$dest"
+}
+
+# Fails if the copy does, so that nothing is changed without a backup.
 backup() {
   [[ -f "$1" ]] || return 0
-  local dest="$1.notchpill-backup-$(date +%Y%m%d%H%M%S)"
-  (umask 077; cp "$1" "$dest")  # Readable only by the owner: a config can hold keys.
+  local dest; dest="$(backup_name "$1")"
+  # Readable only by the owner: a config can hold keys.
+  (umask 077; cp "$1" "$dest") || return 1
   echo "$dest"
 }
 
@@ -134,7 +143,7 @@ def mentions(name, text):
 claude_apply() {
   local settings="$HOME/.claude/settings.json"
   if [[ ! -d "$HOME/.claude" ]]; then skip "Claude Code not found (~/.claude)"; return; fi
-  local b; b="$(backup "$settings")"
+  local b; b="$(backup "$settings")" || { failed "Claude Code — $settings was left as it was: it could not be backed up"; return 0; }
   MODE="$MODE" HOOK="$SCRIPTS/claude-code-notify.sh" \
     PERMISSION_HOOK="$SCRIPTS/claude-code-permission.sh" SETTINGS="$settings" \
     /usr/bin/python3 - <<'PY' || { failed "Claude Code — $settings was left as it was"; return 0; }
@@ -206,8 +215,7 @@ codex_binary() {
 codex_apply() {
   local config="$HOME/.codex/config.toml"
   if [[ ! -d "$HOME/.codex" ]]; then skip "Codex not found (~/.codex)"; return; fi
-  local b="$config.notchpill-backup-$(date +%Y%m%d%H%M%S)"
-  while [[ -e "$b" || -L "$b" ]]; do b="$b-2"; done  # Never an earlier run's backup.
+  local b; b="$(backup_name "$config")"
 
   # Strip our previous hooks and their trust entries before re-adding, so this is
   # idempotent and `--uninstall` is just the strip.
@@ -544,7 +552,7 @@ cursor_apply() {
 
   if [[ "$MODE" == "uninstall" ]]; then
     if [[ -f "$json" ]]; then
-      backup "$json" >/dev/null
+      backup "$json" >/dev/null || { failed "Cursor — $json was left as it was: it could not be backed up"; return 0; }
       /usr/bin/python3 - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
 import json, os, pathlib, sys
 exec(os.environ["OURS_PY"])
@@ -565,7 +573,7 @@ PY
     return
   fi
 
-  local b; b="$(backup "$json")"
+  local b; b="$(backup "$json")" || { failed "Cursor — $json was left as it was: it could not be backed up"; return 0; }
   /usr/bin/python3 - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
 import json, os, pathlib, sys
 exec(os.environ["OURS_PY"])
