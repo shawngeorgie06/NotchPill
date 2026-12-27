@@ -259,13 +259,19 @@ def odd_handler_line(line):
     return ('"""' in line or "'''" in line or re.match(r"""\s*"[^"]*\\""", line)
             or re.match(COMMAND_KEY, line) and (not command or unquote(command[1]) is None))
 STATE = re.compile(r"\s*" + QUOTED + r"\s*=\s*\{.*\}\s*(?:#.*)?")
+def plain_keys(line):
+    """The line with each simple quoted name unescaped, so `"ho\\u006fks"` reads as "hooks"."""
+    def value(token):
+        name = unquote(token[0]) if token[0][0] == '"' and not token["long"] else None
+        return f'"{name}"' if name and re.fullmatch(r"\w+", name) else token[0]
+    return TOML_TOKEN.sub(value, line)
 def unknown_line(section):
     header = section["header"]
     lines = [l for l in section["body"] if l.strip() and not l.strip().startswith("#")
              and not isinstance(l, StringLine)]
     if not header:
-        return next((l for l in lines if HOOKS_KEY.match(l)), None)
-    if not re.match(r"""\s*\[\[?\s*["']?hooks["']?\s*[.\]]""", header):
+        return next((l for l in lines if HOOKS_KEY.match(plain_keys(l))), None)
+    if not re.match(r"""\s*\[\[?\s*["']?hooks["']?\s*[.\]]""", plain_keys(header)):
         return None
     if not KNOWN_HEADER.fullmatch(header):
         return header
@@ -274,14 +280,19 @@ def unknown_line(section):
     if re.match(r"\s*\[\s*hooks\.state\s*\]", header):
         return next((l for l in lines if not STATE.fullmatch(l)), None)
     if re.match(r"\s*\[\[\s*hooks\.\w+\s*\]\]", header):
-        return next((l for l in lines if HOOKS_KEY.match(l) or odd_handler_line(l)), None)
+        return next((l for l in lines if HOOKS_KEY.match(plain_keys(l)) or odd_handler_line(l)), None)
     return next((l for l in lines if odd_handler_line(l)), None)
-for section in sections:
-    if unknown_line(section):
-        if mode == "uninstall" and not mentions("codex-notify.sh", text):
-            raise SystemExit(0)
-        raise SystemExit("config.toml writes its hooks in a form this script can't edit — not touching it:\n  "
-                         + unknown_line(section).strip()[:100])
+# Codex can't read a file with a string like this in it, so neither do we. Only the line's
+# number is shown: the string could be a key or a password.
+invalid = next((f"line {text.count(chr(10), 0, token.start()) + 1}" for token in TOML_TOKEN.finditer(text)
+                if not token["long"] and token[0][0] != "#" and unquote(token[0]) is None), None)
+problem = invalid or next(filter(None, map(unknown_line, sections)), None)
+if problem:
+    if mode == "uninstall" and not mentions("codex-notify.sh", text):
+        raise SystemExit(0)
+    raise SystemExit(("config.toml has text that is not valid TOML" if invalid else
+                      "config.toml writes its hooks in a form this script can't edit")
+                     + " — not touching it:\n  " + problem.strip()[:100])
 
 def command_of(section):
     for line in section["body"]:
