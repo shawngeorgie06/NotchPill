@@ -18,7 +18,7 @@ NotchPill is a personal app on one user's Mac. Judge a risk by what an attacker 
 | A secret appears in agent text | `SecretRedactor` runs on agent messages before display. It matches known shapes, so it is a safety net, not a guarantee. Answer button labels are not redacted |
 | An approval nobody gave | Approvals are off by default. A timeout or unreadable answer becomes `ask`, never `allow` |
 | A reply typed into the wrong window | Deliver straight to the terminal where it supports that. Otherwise paste or type only after the target app comes to the front, and stop if it does not |
-| A tampered update | Trusted GitHub addresses at every redirect, the expected app id and version, a valid signature, and the same root certificate as the installed app, compared by hash. That is the root of the signing chain, not the signing certificate itself; they are the same thing only for a self-signed certificate. Ad-hoc signed installs prove no identity, so they do not update themselves |
+| A tampered update | Trusted GitHub addresses at every redirect, the expected app id and version, a valid signature, and the same root-certificate hash in the new app's signing requirement as in the installed app's. The signing certificate itself is not compared. Ad-hoc signed installs prove no identity, so they do not update themselves |
 
 ## Known gaps
 
