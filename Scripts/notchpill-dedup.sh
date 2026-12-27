@@ -51,8 +51,14 @@ notchpill_find_agent() {
     [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || return 0
     comm="$(ps -o comm= -p "$pid" 2>/dev/null || true)"
     read -r first second _ <<< "$(ps -o args= -p "$pid" 2>/dev/null || true)" || true
-    # An agent installed through npm can run as `node /path/to/claude`.
-    case "${first##*/}" in node|bun) first="$second" ;; esac
+    # An agent installed through npm can run as `node /path/to/claude`, or as the
+    # script inside its package.
+    case "${first##*/}" in node|bun)
+      first="$second"
+      case "$want:$second" in
+        claude:*/@anthropic-ai/claude-code/*|codex:*/@openai/codex/*) first="$want" ;;
+      esac ;;
+    esac
     if [[ "${comm##*/}" == "$want" || "${first##*/}" == "$want" ]]; then
       export NOTCHPILL_AGENT_PID="$pid"
       return 0

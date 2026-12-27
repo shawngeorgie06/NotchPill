@@ -178,9 +178,9 @@ Omit both and you get Claude Code's set over keystrokes, which is what every
 hook written before this sent implicitly. A declared set also overrides
 NotchPill's per-agent guesswork — the signal knows better than the heuristic.
 
-In Terminal, iTerm and cmux, also set `NOTCHPILL_AGENT_PID` to the agent's process
-id when you call the script. NotchPill sends the reply only to the tab that
-process is running in, and sends nothing without it. An agent inside tmux needs
+For an agent in any terminal, also set `NOTCHPILL_AGENT_PID` to the agent's process
+id when you call the script. NotchPill sends nothing to a terminal without it. In
+Terminal, iTerm and cmux the reply goes only to the tab that process is running in. An agent inside tmux needs
 it too, or NotchPill can't tell which pane to use.
 
 

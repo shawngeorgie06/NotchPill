@@ -192,9 +192,8 @@ enum TerminalReplyInjector {
         // Preferred: writes into the session without moving focus. Only for
         // pasted text, because these commands paste and a prompt that waits
         // for a key press ignores a paste.
-        if delivery == .paste, target != .app {
-            guard await isPresent(origin, effects: effects) else { return .sessionNotFound }
-            switch await TerminalDirectDelivery.send(text: text, to: target,
+        if delivery == .paste, target != .app, let origin {
+            switch await TerminalDirectDelivery.send(text: text, to: target, from: origin,
                                                      appendReturn: appendReturn, script: effects.script) {
             case .delivered: return nil
             case .failed(let error): return error
@@ -226,18 +225,31 @@ enum TerminalReplyInjector {
         // 125 × 20ms ≈ 2.5s. Generous on purpose: a terminal on another Space
         // routinely costs more than 600ms, and overrunning this discards the send.
         for _ in 0..<125 where effects.frontmost() != bundleId { await effects.sleep(0.02) }
-        // Then briefly for the tab itself, which can switch a moment later.
-        var ready = await readiness(of: target, bundleId: bundleId, origin: origin, effects: effects)
-        for _ in 0..<10 where ready == .elsewhere && effects.frontmost() == bundleId {
-            await effects.sleep(0.05)
+        // Then briefly for the tab itself, which can switch a moment later. The
+        // deadline is for a terminal that takes seconds over each answer.
+        let deadline = Date().addingTimeInterval(3)
+        var saved: (contents: ClipboardContents, version: Int)?
+        var ready = Readiness.elsewhere
+        for attempt in 0..<10 where attempt == 0 || Date() < deadline {
+            // Reading the clipboard can be slow, as the app that owns it may have
+            // to produce the data, so it comes before the check, not after.
+            if delivery == .paste, saved?.version != effects.clipboardVersion() {
+                let version = effects.clipboardVersion()
+                saved = (effects.clipboard(), version)
+            }
             ready = await readiness(of: target, bundleId: bundleId, origin: origin, effects: effects)
+            // Something copied meanwhile would be lost by pasting now.
+            let copied = saved.map { $0.version != effects.clipboardVersion() } ?? false
+            if ready == .ready, copied { ready = .elsewhere }
+            guard ready == .elsewhere, effects.frontmost() == bundleId else { break }
+            await effects.sleep(0.05)
         }
         switch ready {
         case .ready: break
         case .agentGone: return .sessionNotFound
         case .denied: return .automationDenied
         case .elsewhere:
-            log("ABORT: \(bundleId) never came to the front (still \(effects.frontmost() ?? "nil"))")
+            log("ABORT: \(bundleId) not ready (front: \(effects.frontmost() ?? "nil"))")
             return .focusTimeout
         }
 
@@ -245,9 +257,8 @@ enum TerminalReplyInjector {
         var restore: (contents: ClipboardContents, version: Int)?
         switch delivery {
         case .paste:
-            let contents = effects.clipboard()
             effects.setClipboard(text)
-            restore = (contents, effects.clipboardVersion())
+            restore = saved.map { ($0.contents, effects.clipboardVersion()) }
             effects.pressPaste()
             await effects.sleep(pasteToReturn)
         case .keystrokes:

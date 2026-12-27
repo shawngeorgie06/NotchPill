@@ -12,6 +12,7 @@ private let terminal = "com.apple.Terminal"
 private let iTerm = "com.googlecode.iterm2"
 private let cmux = "com.cmuxterm.app"
 private let warp = "dev.warp.Warp-Stable"
+private let cursor = "com.todesktop.230313mzl4w4u92"
 
 private let started = "Sun Dec 27 03:36:09 2026"
 private let socket = "/private/tmp/tmux-501/work"
@@ -47,7 +48,7 @@ private final class FakeDesktop {
         var fx = TerminalReplyInjector.Effects()
         fx.frontmost = { self.front }
         fx.activate = { app in if self.focusable { self.front = app }; self.note("activate \(app)") }
-        fx.clipboard = { self.clipboard }
+        fx.clipboard = { let was = self.clipboard; self.on["read clipboard"]?(); return was }
         fx.clipboardVersion = { self.version }
         fx.setClipboard = { text in
             self.clipboard = [["text": Data(text.utf8)]]; self.version += 1; self.note("copy")
@@ -114,6 +115,32 @@ struct AgentPresenceTests {
         #expect(origin().presence(in: output) == .gone)
     }
 
+    /// Runs the AppleScript check for real, with a stand-in for `ps`' answer about
+    /// this process where the test run has no terminal of its own.
+    @MainActor @Test func theScriptCheckAgreesWithThisOne() async throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let output = try #require(await TerminalReplyInjector.Effects().process(pid))
+        let me = AgentOrigin(pid: pid, started: output.split(whereSeparator: \.isWhitespace).prefix(5).joined(separator: " "))
+        func check(_ origin: AgentOrigin, answer: String? = nil) async -> TerminalScriptResult {
+            var handler = origin.presenceHandler
+            if let answer {
+                let ps = "/usr/bin/env " + AgentOrigin.processArguments(pid: pid).joined(separator: " ")
+                #expect(handler.contains(ps))
+                handler = handler.replacingOccurrences(of: ps, with: "echo '\(answer)'")
+            }
+            return await TerminalScriptResult.run(handler + "return my agentIsThere()")
+        }
+        for answer in ["\(me.started) S+ ttys003", "\(me.started) T ttys003", "\(me.started) Z+ ttys003",
+                       "\(started) S+ ttys003", ""] {
+            let expected = me.presence(in: answer) != .gone
+            #expect(await check(me, answer: answer) == .value(expected ? "true" : "false"))
+        }
+        // Real `ps`, whether or not this run is in the foreground of a terminal.
+        let foreground = output.split(whereSeparator: \.isWhitespace)[5].contains("+")
+        #expect(await check(me) == .value(foreground ? "true" : "false"))
+        #expect(await check(AgentOrigin(pid: pid, started: "x'; true; '")) == .value("false"))
+    }
+
     @MainActor @Test func thisProcessIsFoundWithRealPs() async throws {
         let pid = ProcessInfo.processInfo.processIdentifier
         let effects = TerminalReplyInjector.Effects()
@@ -142,8 +169,11 @@ struct TerminalSessionTargetTests {
     }
 
     @Test func withoutAnOriginATerminalIsRefused() async {
-        for app in [terminal, iTerm, cmux] { #expect(await resolve(app, nil) == .failure(.sessionNotFound)) }
-        #expect(await resolve(warp, nil) == .success(.app))
+        for app in [terminal, iTerm, cmux, warp, "com.mitchellh.ghostty"] {
+            #expect(await resolve(app, nil) == .failure(.sessionNotFound))
+        }
+        #expect(await resolve(warp, origin()) == .success(.app))
+        #expect(await resolve(cursor, nil) == .success(.app))
     }
 
     @Test func aReplacedAgentIsRefusedInEveryApp() async {
@@ -196,6 +226,27 @@ struct ReplyDeliveryTests {
         #expect(await desktop.deliver(delivery: .paste) == nil)
         #expect(desktop.log == ["script"])
         #expect(desktop.front == "com.apple.Safari")
+    }
+
+    /// The permission question can sit there for as long as the agent takes to quit.
+    @Test func theScriptItselfLooksForTheAgentBeforeWriting() async throws {
+        let targets: [(TerminalSessionTarget, String)] = [
+            (.cmux(terminalId: "T1"), "input text"), (.tty(bundleId: terminal, tty: "/dev/ttys003"), "do script"),
+            (.tty(bundleId: iTerm, tty: "/dev/ttys003"), "write text"),
+        ]
+        for (target, write) in targets {
+            var source = ""
+            let outcome = await TerminalDirectDelivery.send(text: "yes", to: target, from: origin(), appendReturn: true) {
+                source = $0
+                return .value("gone")
+            }
+            #expect(outcome == .failed(.sessionNotFound))
+            #expect(source.hasPrefix("on agentIsThere()"))
+            let check = try #require(source.range(of: "if not my agentIsThere() then return \"gone\""))
+            let next = source[check.upperBound...].split(separator: "\n").first.map(String.init) ?? ""
+            #expect(next.contains(write))
+            #expect(source.components(separatedBy: write).count == 2)
+        }
     }
 
     @Test func aBrokenDirectSendIsNotTriedTwice() async {
@@ -266,14 +317,33 @@ struct ReplyDeliveryTests {
     }
 
     @Test func otherAppsAreCheckedByAppOnly() async {
-        #expect(await desktop.deliver(to: warp, delivery: .paste, origin: nil) == nil)
-        #expect(desktop.log == ["activate \(warp)", "copy", "paste", "return", "restore"])
+        #expect(await desktop.deliver(to: cursor, delivery: .paste, origin: nil) == nil)
+        #expect(desktop.log == ["activate \(cursor)", "copy", "paste", "return", "restore"])
     }
 
     @Test func theClipboardComesBackWhateverItHeld() async {
         let before = desktop.clipboard
         #expect(await desktop.deliver(to: warp, delivery: .paste) == nil)
         #expect(desktop.clipboard == before)
+    }
+
+    @Test func nothingIsPastedIfFocusMovesWhileTheClipboardIsRead() async {
+        desktop.on["read clipboard"] = { self.desktop.front = "com.apple.Safari" }
+        let before = desktop.clipboard
+        #expect(await desktop.deliver(to: warp, delivery: .paste) == .focusTimeout)
+        #expect(desktop.untouched && !desktop.log.contains("copy"))
+        #expect(desktop.clipboard == before)
+    }
+
+    @Test func aCopyMadeWhileTheClipboardIsReadIsTheOneKept() async {
+        let mine: TerminalReplyInjector.ClipboardContents = [["text": Data("mine".utf8)]]
+        desktop.on["read clipboard"] = {
+            self.desktop.on["read clipboard"] = nil
+            self.desktop.clipboard = mine; self.desktop.version += 1
+        }
+        #expect(await desktop.deliver(to: warp, delivery: .paste) == nil)
+        #expect(desktop.log.filter { $0 == "paste" }.count == 1)
+        #expect(desktop.clipboard == mine)
     }
 
     @Test func aFreshCopyIsKept() async {

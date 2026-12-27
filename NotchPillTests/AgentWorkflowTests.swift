@@ -1300,14 +1300,6 @@ struct AgentHookDetectionTests {
         #expect(AgentHooks.isInstalled(inConfig: #"{"command": "/x\/Scripts\/claude-code-notify.sh"}"#))
     }
 
-    // Detection must agree with the installer's own --status.
-    @Test("the installer looks for the same scripts")
-    func matchesInstaller() throws {
-        let installer = try String(contentsOf: repositoryFile("Scripts/install-agent-hooks.sh"),
-                                   encoding: .utf8)
-        #expect(installer.contains("OURS_IN_CONFIG='\(AgentHooks.hookPattern)'\n"))
-    }
-
     @Test("an unrelated config is not wired up")
     func noMarker() {
         #expect(!AgentHooks.isInstalled(inConfig: #"{"hooks": {"Stop": []}}"#))

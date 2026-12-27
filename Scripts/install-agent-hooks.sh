@@ -40,18 +40,33 @@ backup() {
   echo "$dest"
 }
 
+# One agent's config that we can't edit must not stop the others.
+FAILED=0
+failed() { FAILED=1; warn "$1"; }
+
 # Which hooks are ours. Other tools' hooks stay, even ones that mention NotchPill,
 # so a command counts only when all it does is run one of our scripts. The names
 # under Scripts/ are ordinary ones, so their folder has to be NotchPill's too.
 export OUR_SCRIPTS_DIR="$SCRIPTS"
 export OURS_PY='
 import os, re, shlex
-OUR_SCRIPT = re.compile(
-    r"(?:(?:^|/)Scripts/(?:claude-code-notify|claude-code-permission|codex-notify)"
-    r"|(?:^|/)notchpill-(?:agent-question|agent-response-question|dev-ready-stop|dev-ready-subagent-stop))\.sh$")
+OUR_SCRIPT = re.compile(r"Scripts/(?:claude-code-notify|claude-code-permission|codex-notify)\.sh")
+OUR_CURSOR_SCRIPT = re.compile(
+    r"notchpill-(?:agent-question|agent-response-question|dev-ready-stop|dev-ready-subagent-stop)\.sh")
+def is_our_folder(folder):
+    if folder == os.environ.get("OUR_SCRIPTS_DIR"):
+        return True
+    if os.path.isdir(folder):
+        return os.path.isfile(os.path.join(folder, "notify-notchpill.sh"))
+    # A copy that has since been moved or deleted: only its name is left to go by.
+    return any(part.lower() in ("notchpill", "notchpill.app", "notchpill dev.app") for part in folder.split("/"))
 def is_our_script(path):
-    return OUR_SCRIPT.search(path) is not None and (
-        "notchpill" in path.lower() or os.path.dirname(path) == os.environ.get("OUR_SCRIPTS_DIR"))
+    path = re.sub(r"^(?:\$HOME|\$\{HOME\}|~)(?=/)", lambda _: os.path.expanduser("~"), path)
+    folder, name = os.path.split(path)
+    if OUR_CURSOR_SCRIPT.fullmatch(name):
+        return folder in ("./hooks", os.path.expanduser("~/.cursor/hooks")) or (
+            os.path.basename(folder) == "cursor-hooks" and is_our_folder(os.path.dirname(folder)))
+    return OUR_SCRIPT.fullmatch(os.path.basename(folder) + "/" + name) is not None and is_our_folder(folder)
 def is_ours(command):
     # The shell would run more than our script for any of these.
     if not isinstance(command, str) or re.search(r"[\n\r`]|\$\(", command):
@@ -73,9 +88,6 @@ def is_ours(command):
     return bool(words) and is_our_script(words[0]) and (
         len(words) == 1 or (len(words) == 2 and words[1].isalpha()))
 '
-# The same scripts, found anywhere in a config. AgentHooks.swift uses this pattern too.
-OURS_IN_CONFIG='(^|[^A-Za-z0-9_-])(Scripts\\?/(claude-code-notify|claude-code-permission|codex-notify)|notchpill-(agent-question|agent-response-question|dev-ready-stop|dev-ready-subagent-stop))\.sh([^A-Za-z0-9_.-]|$)'
-
 # ── Claude Code ───────────────────────────────────────────────────────────────
 # Hooks live in ~/.claude/settings.json. Stop/SubagentStop peek when a turn ends;
 # Notification peeks when Claude is blocked asking for input. PreToolUse carries
@@ -88,7 +100,7 @@ claude_apply() {
   local b; b="$(backup "$settings")"
   MODE="$MODE" HOOK="$SCRIPTS/claude-code-notify.sh" \
     PERMISSION_HOOK="$SCRIPTS/claude-code-permission.sh" SETTINGS="$settings" \
-    /usr/bin/python3 - <<'PY'
+    /usr/bin/python3 - <<'PY' || { failed "Claude Code — $settings was left as it was"; return 0; }
 import json, os, pathlib, shlex
 exec(os.environ["OURS_PY"])
 settings = pathlib.Path(os.environ["SETTINGS"])
@@ -161,7 +173,7 @@ codex_apply() {
 
   # Strip our previous hooks and their trust entries before re-adding, so this is
   # idempotent and `--uninstall` is just the strip.
-  MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" /usr/bin/python3 - <<'PY'
+  MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" /usr/bin/python3 - <<'PY' || { failed "Codex — $config was left as it was"; return 0; }
 import json, os, pathlib, re, shlex
 exec(os.environ["OURS_PY"])
 config = pathlib.Path(os.environ["CONFIG"])
@@ -187,12 +199,46 @@ for line in text.splitlines():
     else:
         sections[-1]["body"] += pending + [line]; pending = []
 
+QUOTED = r"""("(?:[^"\\]|\\.)*"|'[^']*')"""
+def unquote(quoted):
+    try: return json.loads(quoted) if quoted[0] == '"' else quoted[1:-1]
+    except ValueError: return None
+
+# TOML has other ways to write hooks, such as `hooks = {...}` or `[hooks.Stop]`.
+# Adding ours next to one of those could break the file, or hide a hook of ours in
+# it, so only the forms below are edited.
+KNOWN_HEADER = re.compile(r"\s*(?:\[\s*hooks(?:\.state(?:\." + QUOTED + r")?)?\s*\]"
+                          r"|\[\[\s*hooks\.\w+(?:\.hooks)?\s*\]\])\s*(?:#.*)?")
+HOOKS_KEY = re.compile(r"""\s*["']?hooks["']?\s*[.=]""")
+SCALAR = re.compile(r"\s*[\w-]+\s*=\s*(?:" + QUOTED + r"|[\w.+:-]+)\s*(?:#.*)?")
+STATE = re.compile(r"\s*" + QUOTED + r"\s*=\s*\{.*\}\s*(?:#.*)?")
+def unknown_line(section):
+    header = section["header"]
+    lines = [l for l in section["body"] if l.strip() and not l.strip().startswith("#")]
+    if not header:
+        return next((l for l in lines if HOOKS_KEY.match(l)), None)
+    if not re.match(r"""\s*\[\[?\s*["']?hooks["']?\s*[.\]]""", header):
+        return None
+    if not KNOWN_HEADER.fullmatch(header):
+        return header
+    if re.match(r"\s*\[\s*hooks\s*\]", header):
+        return next((l for l in lines if not SCALAR.fullmatch(l)), None)
+    if re.match(r"\s*\[\s*hooks\.state\s*\]", header):
+        return next((l for l in lines if not STATE.fullmatch(l)), None)
+    if re.match(r"\s*\[\[\s*hooks\.\w+\s*\]\]", header):
+        return next((l for l in lines if HOOKS_KEY.match(l)), None)
+for section in sections:
+    if unknown_line(section):
+        if mode == "uninstall" and not any(is_ours(unquote(q)) for q in re.findall(QUOTED, text)):
+            raise SystemExit(0)
+        raise SystemExit("config.toml writes its hooks in a form this script can't edit — not touching it:\n  "
+                         + unknown_line(section).strip()[:100])
+
 def command_of(section):
     for line in section["body"]:
-        m = re.match(r"""\s*command\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')""", line)
+        m = re.match(r"\s*command\s*=\s*" + QUOTED, line)
         if m:
-            try: return json.loads(m[1]) if m[1][0] == '"' else m[1][1:-1]
-            except ValueError: return None
+            return unquote(m[1])
 
 # Codex knows a hook by its place: "<config>:<event>:<group>:<handler>". Removing
 # ours moves later ones up, so their trust entries have to move with them.
@@ -230,13 +276,14 @@ def new_key(key):
     return now and f"{path}.toml:{now}"
 
 def rekey(line, m):
-    key = json.loads(m[1]) if m[1][0] == '"' else m[1][1:-1]
-    now = new_key(key)
+    key = unquote(m[1])
+    now = key and new_key(key)
+    if key is None:
+        return line
     if now is None or now == key:
         return now and line
     return line[:m.start(1)] + json.dumps(now, ensure_ascii=False) + line[m.end(1):]
 
-QUOTED = r"""("(?:[^"\\]|\\.)*"|'[^']*')"""
 for section in sections:
     header = section["header"]
     m = re.match(r"\s*\[\s*hooks\.state\." + QUOTED, header)
@@ -282,7 +329,7 @@ PY
     warn "  they will NOT run until trusted; see docs/CODEX-HOOK.md"
     return
   fi
-  CODEX="$codex" CONFIG="$config" HOOK="$SCRIPTS/codex-notify.sh" /usr/bin/python3 - <<'PY'
+  CODEX="$codex" CONFIG="$config" HOOK="$SCRIPTS/codex-notify.sh" /usr/bin/python3 - <<'PY' || { failed "Codex — hooks written, but trusting them failed, so they will not run"; return 0; }
 import json, os, pathlib, re, shlex, subprocess, threading
 codex, config = os.environ["CODEX"], pathlib.Path(os.environ["CONFIG"])
 home = str(config.parent)
@@ -348,7 +395,9 @@ cursor_apply() {
   if [[ ! -d "$dir" ]]; then skip "Cursor not found (~/.cursor)"; return; fi
 
   if [[ "$MODE" == "uninstall" ]]; then
-    [[ -f "$json" ]] && { backup "$json" >/dev/null; /usr/bin/python3 - "$json" <<'PY'
+    if [[ -f "$json" ]]; then
+      backup "$json" >/dev/null
+      /usr/bin/python3 - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
 import json, os, pathlib, sys
 exec(os.environ["OURS_PY"])
 p = pathlib.Path(sys.argv[1])
@@ -361,7 +410,7 @@ for ev, entries in list(d.get("hooks", {}).items()):
 if not d.get("hooks"): d.pop("hooks", None)
 p.write_text(json.dumps(d, indent=2) + "\n")
 PY
-    }
+    fi
     local name
     for name in "${CURSOR_WRAPPERS[@]}"; do rm -f "$dir/hooks/$name.sh"; done
     ok "Cursor — hooks removed"
@@ -369,7 +418,7 @@ PY
   fi
 
   local b; b="$(backup "$json")"
-  /usr/bin/python3 - "$json" <<'PY'
+  /usr/bin/python3 - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
 import json, os, pathlib, sys
 exec(os.environ["OURS_PY"])
 p = pathlib.Path(sys.argv[1])
@@ -403,21 +452,42 @@ PY
 }
 
 # ── status ────────────────────────────────────────────────────────────────────
+# Reads the commands the way the installer does, so both agree on what is ours.
+has_our_hooks() {
+  [[ -f "$1" ]] && /usr/bin/python3 - "$1" <<'PY' 2>/dev/null
+import json, os, pathlib, re, sys
+exec(os.environ["OURS_PY"])
+def commands(value):
+    if isinstance(value, dict):
+        yield value.get("command")
+        value = list(value.values())
+    for item in value if isinstance(value, list) else []:
+        yield from commands(item)
+text = pathlib.Path(sys.argv[1]).read_text()
+if sys.argv[1].endswith(".json"):
+    found = commands(json.loads(text))
+else:
+    found = [json.loads(basic) if basic else literal[1:-1] for basic, literal in re.findall(
+        r"""(?m)^[^#\n]*?\bcommand\s*=\s*(?:("(?:[^"\\]|\\.)*")|('[^']*'))""", text)]
+sys.exit(not any(is_ours(command) for command in found))
+PY
+}
+
 status_report() {
   local s="$HOME/.claude/settings.json"
-  if [[ -f "$s" ]] && grep -qE "$OURS_IN_CONFIG" "$s"; then ok "Claude Code — wired up"
+  if has_our_hooks "$s"; then ok "Claude Code — wired up"
   elif [[ -d "$HOME/.claude" ]]; then warn "Claude Code — installed, no NotchPill hooks"
   else skip "Claude Code — not installed"; fi
 
   local c="$HOME/.codex/config.toml"
-  if [[ -f "$c" ]] && grep -qE "$OURS_IN_CONFIG" "$c"; then
+  if has_our_hooks "$c"; then
     grep -q "trusted_hash" "$c" && ok "Codex — wired up and trusted" \
                                 || warn "Codex — hooks present but UNTRUSTED (they will not run)"
   elif [[ -d "$HOME/.codex" ]]; then warn "Codex — installed, no NotchPill hooks"
   else skip "Codex — not installed"; fi
 
   local j="$HOME/.cursor/hooks.json"
-  if [[ -f "$j" ]] && grep -qE "$OURS_IN_CONFIG" "$j"; then
+  if has_our_hooks "$j"; then
     local missing=0 name
     for name in "${CURSOR_WRAPPERS[@]}"; do
       [[ -x "$HOME/.cursor/hooks/$name.sh" ]] || missing=1
@@ -441,5 +511,6 @@ case "$MODE" in
     done
     echo
     status_report
+    [[ "$FAILED" == 0 ]] || exit 1
     ;;
 esac

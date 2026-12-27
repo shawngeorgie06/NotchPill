@@ -46,6 +46,26 @@ extension AgentOrigin {
         case present(tty: String?)
     }
 
+    /// The same check as `presence`, as an AppleScript handler `agentIsThere()`.
+    /// A script asks right before it writes, because everything earlier in it can
+    /// wait: for the macOS permission question, or for a busy terminal.
+    var presenceHandler: String {
+        // `started` and the tty come from a file, and this is a shell command.
+        let started = started.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == " " || $0 == ":") }
+        let ps = Self.processArguments(pid: pid).joined(separator: " ")
+        return """
+        on agentIsThere()
+            try
+                do shell script "set -- $(/usr/bin/env \(ps)); [ $# = 7 ] && [ \\"$1 $2 $3 $4 $5\\" = '\(started)' ] && case $6 in Z*) false;; *+*) true;; *) false;; esac"
+                return true
+            on error
+                return false
+            end try
+        end agentIsThere
+
+        """
+    }
+
     func presence(in psOutput: String?) -> Presence {
         // `Sun Dec 27 03:36:09 2026 S+ ttys003`
         let words = (psOutput ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
@@ -64,7 +84,8 @@ extension AgentOrigin {
 /// A reply in the wrong tab can run as a shell command or answer another
 /// agent's prompt, so anything short of the agent's own terminal is refused.
 enum TerminalSessionTarget: Equatable {
-    /// An app that can't tell us about its tabs. Only the app is checked.
+    /// An app that can't tell us about its tabs. Only the app is checked, and
+    /// for a terminal also that the agent is still running.
     case app
     /// A Terminal or iTerm session, named by its tty.
     case tty(bundleId: String, tty: String)
@@ -80,7 +101,11 @@ enum TerminalSessionTarget: Equatable {
                         effects: TerminalReplyInjector.Effects) async
         -> Result<TerminalSessionTarget, ReplyError> {
         let namesItsTabs = TerminalDirectDelivery.supports(bundleId: bundleId)
-        guard let origin else { return namesItsTabs ? .failure(.sessionNotFound) : .success(.app) }
+        guard let origin else {
+            // With no agent left, a terminal's shell would run the reply.
+            return DevReadyAlert.terminalHostBundleIds.contains(bundleId)
+                ? .failure(.sessionNotFound) : .success(.app)
+        }
         guard case .present(let tty) = origin.presence(in: await effects.process(origin.pid)) else {
             return .failure(.sessionNotFound)
         }

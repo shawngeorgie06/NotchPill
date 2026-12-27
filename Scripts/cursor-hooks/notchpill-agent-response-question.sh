@@ -40,6 +40,7 @@ fi
 # add a second, generic one on top of this specific question.
 mkdir -p "${HOME}/.notchpill/pending" 2>/dev/null || true
 chmod 700 "${HOME}/.notchpill" 2>/dev/null || true
+chmod 600 "${HOME}/.notchpill/pending/.recent-question" 2>/dev/null || true
 date +%s > "${HOME}/.notchpill/pending/.recent-question" 2>/dev/null || true
 
 printf '%s\n' '{}'

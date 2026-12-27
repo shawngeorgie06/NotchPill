@@ -49,6 +49,9 @@ enum TerminalDirectDelivery {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
+    // The three scripts below need `AgentOrigin.presenceHandler` in front of them;
+    // `send` adds it.
+
     /// Writes to the cmux terminal with this id, and submits it when asked.
     static func cmuxScript(text: String, terminalId: String, appendReturn: Bool) -> String? {
         guard canRepresent(text), !terminalId.isEmpty else { return nil }
@@ -60,6 +63,7 @@ enum TerminalDirectDelivery {
                 repeat with cmuxTab in tabs of cmuxWindow
                     repeat with target in terminals of cmuxTab
                         if id of target is "\(escaped(terminalId))" then
+                            if not my agentIsThere() then return "gone"
                             input text "\(escaped(text))" to target\(submit)
                             return true
                         end if
@@ -87,6 +91,7 @@ enum TerminalDirectDelivery {
             repeat with aWindow in windows
                 repeat with aTab in tabs of aWindow
                     if tty of aTab is "\(escaped(tty))" then
+                        if not my agentIsThere() then return "gone"
                         do script "\(escaped(text))" in aTab
                         return true
                     end if
@@ -110,6 +115,7 @@ enum TerminalDirectDelivery {
                 repeat with aTab in tabs of aWindow
                     repeat with aSession in sessions of aTab
                         if tty of aSession is "\(escaped(tty))" then
+                            if not my agentIsThere() then return "gone"
                             tell aSession to write text "\(escaped(text))"\(newline)
                             return true
                         end if
@@ -131,7 +137,7 @@ enum TerminalDirectDelivery {
     }
 
     @MainActor
-    static func send(text: String, to target: TerminalSessionTarget, appendReturn: Bool,
+    static func send(text: String, to target: TerminalSessionTarget, from origin: AgentOrigin, appendReturn: Bool,
                      script: TerminalSessionTarget.Script) async -> Outcome {
         let source: String?
         switch target {
@@ -145,7 +151,7 @@ enum TerminalDirectDelivery {
             source = nil
         }
         guard let source else { return .unsupported }
-        switch await script(source) {
+        switch await script(origin.presenceHandler + source) {
         case .value("true"): return .delivered
         case .value: return .failed(.sessionNotFound)
         case .denied: return .failed(.automationDenied)

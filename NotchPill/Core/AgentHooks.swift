@@ -7,8 +7,7 @@ import Foundation
 /// same button, and duplicating a `Process` launch is how two call sites drift.
 enum AgentHooks {
     /// Where each agent keeps the config the installer writes into, relative to
-    /// home. Detection uses the same pattern as the installer's own `--status`,
-    /// because the two must agree.
+    /// home.
     nonisolated static let configPaths = [
         ".claude/settings.json",
         ".codex/config.toml",
@@ -16,8 +15,9 @@ enum AgentHooks {
     ]
 
     /// The scripts NotchPill installs, by name. Merely mentioning NotchPill does
-    /// not count: that also matched other tools' hooks. Kept identical to
-    /// `OURS_IN_CONFIG` in `Scripts/install-agent-hooks.sh`; a test compares them.
+    /// not count: that also matched other tools' hooks. This is only a hint for the
+    /// onboarding guide and diagnostics. The installer checks each command fully
+    /// before it removes anything, and its `--status` is the exact answer.
     nonisolated static let hookPattern =
         #"(^|[^A-Za-z0-9_-])(Scripts\\?/(claude-code-notify|claude-code-permission|codex-notify)|notchpill-(agent-question|agent-response-question|dev-ready-stop|dev-ready-subagent-stop))\.sh([^A-Za-z0-9_.-]|$)"#
 

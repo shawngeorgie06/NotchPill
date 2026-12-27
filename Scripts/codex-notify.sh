@@ -220,6 +220,8 @@ case "$EVENT" in
           && chmod 700 "${HOME}/.notchpill" 2>/dev/null \
           && printf '%s' "$INPUT" > "$DUMP" 2>/dev/null || true
       fi
+      # A copy from an older version was readable by other accounts.
+      chmod 600 "$DUMP" 2>/dev/null || true
     fi
     # `delivery=none`: Codex's approval prompt has its own keymap, and in the
     # desktop app there is no TUI to type into at all — so say so in the signal
