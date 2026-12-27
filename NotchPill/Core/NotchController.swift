@@ -1540,7 +1540,7 @@ final class NotchController {
             guard let message = await agentSessions.lastAgentMessage(sessionId: sessionId)
             else { return }
             await MainActor.run {
-                self.state.setAgentMessage(message, forAlert: alert.id)
+                self.state.setAgentMessage(message, forAlert: alert.id, session: sessionId)
             }
         }
     }

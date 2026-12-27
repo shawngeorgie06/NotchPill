@@ -337,6 +337,22 @@ struct AlertOriginTests {
         }
     }
 
+    @MainActor @Test func aFoldedRowNeverShowsOneAgentsWordsOverAnothersReply() {
+        func alert(_ id: String, message: String?, at time: Double) -> DevReadyAlert {
+            DevReadyAlert(id: id, title: "p", createdAt: time, sessionId: "session-\(id)", agentMessage: message)
+        }
+        let state = NotchState()
+        state.enqueueDevReady([alert("a", message: "from a", at: 1), alert("b", message: nil, at: 2)])
+        #expect(state.devReadyAlerts.count == 1)
+        #expect(state.devReadyAlerts[0].sessionId == "session-b")
+        #expect(state.devReadyAlerts[0].agentMessage == nil)
+        // The row keeps a's id, so a late lookup for a must not land on it.
+        state.setAgentMessage("late a", forAlert: "a", session: "session-a")
+        #expect(state.devReadyAlerts[0].agentMessage == nil)
+        state.setAgentMessage("from b", forAlert: "b", session: "session-b")
+        #expect(state.devReadyAlerts[0].agentMessage == "from b")
+    }
+
     @Test func aMalformedOriginDoesNotLoseTheAlert() throws {
         let decoded = try JSONDecoder().decode(DevReadyAlert.self, from: Data(#"{"id":"a","title":"t","origin":{"pid":"x"}}"#.utf8))
         #expect(decoded.origin == nil)

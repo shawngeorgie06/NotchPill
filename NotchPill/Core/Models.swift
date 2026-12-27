@@ -713,8 +713,8 @@ extension DevReadyAlert {
     /// Folds `other` into this row, keeping this row's identity so anything
     /// already pointing at it — dismissal, pinning, the focus tap — still
     /// resolves. Carries the newest timestamp so ordering stays honest, and
-    /// the newest message together with the session that said it, so a reply
-    /// goes to the agent whose words are on screen.
+    /// the newest session together with its own message, even when that is still
+    /// missing, so a reply never goes to one agent under another's words.
     func folding(_ other: DevReadyAlert) -> DevReadyAlert {
         var merged = self
         merged.groupedCount = completionCount + other.completionCount
@@ -722,9 +722,8 @@ extension DevReadyAlert {
         merged.createdAt = other.createdAt ?? createdAt
         merged.bundleId = other.bundleId
         merged.origin = other.origin
-        if let message = other.agentMessage, !message.isEmpty {
-            merged.agentMessage = message
-        }
+        merged.sessionId = other.sessionId
+        merged.agentMessage = other.agentMessage
         return merged
     }
 
