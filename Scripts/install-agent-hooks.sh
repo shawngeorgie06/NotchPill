@@ -282,17 +282,32 @@ def unknown_line(section):
     if re.match(r"\s*\[\[\s*hooks\.\w+\s*\]\]", header):
         return next((l for l in lines if HOOKS_KEY.match(plain_keys(l)) or odd_handler_line(l)), None)
     return next((l for l in lines if odd_handler_line(l)), None)
-# Codex can't read a file with a string like this in it, so neither do we. Only the line's
-# number is shown: the string could be a key or a password.
-invalid = next((f"line {text.count(chr(10), 0, token.start()) + 1}" for token in TOML_TOKEN.finditer(text)
-                if not token["long"] and token[0][0] != "#" and unquote(token[0]) is None), None)
-problem = invalid or next(filter(None, map(unknown_line, sections)), None)
-if problem:
+# Codex can't read a file with a string like this in it, so neither do we. Only a line's
+# number is ever shown: the line itself could hold a key or a password.
+def bad_string(text):
+    """Where the first string TOML does not allow starts, or None."""
+    end = 0
+    for token in TOML_TOKEN.finditer(text):
+        stray = re.search(r"""["']""", text[end:token.start()])
+        if stray:
+            return end + stray.start()
+        long = token["long"]
+        if (not re.fullmatch(r"""("{3})(?:[^\\]|\\.)*?"{3,5}|'{3}.*?'{3,5}""", long, re.S) if long
+                else token[0][0] != "#" and unquote(token[0]) is None):
+            return token.start()
+        end = token.end()
+    stray = re.search(r"""["']""", text[end:])
+    return end + stray.start() if stray else None
+invalid = bad_string(text)
+odd = next(filter(None, map(unknown_line, sections)), None)
+if invalid is not None or odd:
     if mode == "uninstall" and not mentions("codex-notify.sh", text):
         raise SystemExit(0)
-    raise SystemExit(("config.toml has text that is not valid TOML" if invalid else
-                      "config.toml writes its hooks in a form this script can't edit")
-                     + " — not touching it:\n  " + problem.strip()[:100])
+    if invalid is not None:
+        raise SystemExit("config.toml has text that is not valid TOML — not touching it:\n  line %d"
+                         % (text.count("\n", 0, invalid) + 1))
+    raise SystemExit("config.toml writes its hooks in a form this script can't edit — not touching it:\n  line %d"
+                     % next(n + 1 for n, line in enumerate(text.split("\n")) if n not in inside and line == odd))
 
 def command_of(section):
     for line in section["body"]:
@@ -313,14 +328,16 @@ for section in sections:
         groups.append((section, []))
     elif groups:
         groups[-1][1].append(section)
-moved = {}
+moved, removed = {}, set()
 for name, groups in events.items():
     place = 0
     for g, (group, handlers) in enumerate(groups):
         kept = 0
         for h, handler in enumerate(handlers):
             handler["drop"] = is_ours(command_of(handler))
-            if not handler["drop"]:
+            if handler["drop"]:
+                removed.add((name, g, h))
+            else:
                 moved[(name, g, h)] = f"{name}:{place}:{kept}"
                 kept += 1
         group["drop"] = bool(handlers) and not kept
@@ -332,8 +349,12 @@ def new_key(key):
     m = re.fullmatch(r"(\w+):(\d+):(\d+)", place)
     if not m or os.path.realpath(path + ".toml") != os.path.realpath(config) or m[1] not in events:
         return key
-    now = moved.get((m[1], int(m[2]), int(m[3])))
-    return now and f"{path}.toml:{now}"
+    at = (m[1], int(m[2]), int(m[3]))
+    if at in moved:
+        return f"{path}.toml:{moved[at]}"
+    # No hook is there now, perhaps because it is commented out. Its entry is not ours
+    # to remove, unless the place now belongs to a hook that moved.
+    return None if at in removed or "%s:%d:%d" % at in moved.values() else key
 
 def rekey(line, m):
     key = unquote(m[1])
