@@ -265,8 +265,13 @@ enum UpdateInstaller {
         trap '/bin/rm -f "${BASH_SOURCE[0]}"' EXIT
         pid="$1"; dest="$2"; new="$3"; staging="$4"; log="$5"
         report() {
-          mkdir -p "$(/usr/bin/dirname "$log")" 2>/dev/null || true
-          /usr/bin/printf '%s %s\\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$log" 2>/dev/null || true
+          # A subshell, so the private umask never reaches the app being copied.
+          (
+            umask 077
+            mkdir -p "$(/usr/bin/dirname "$log")"
+            [ ! -e "$log" ] || /bin/chmod 600 "$log"
+            /usr/bin/printf '%s %s\\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$log"
+          ) 2>/dev/null || true
           /usr/bin/logger -t NotchPill "$1" 2>/dev/null || true
         }
         show_failure() {

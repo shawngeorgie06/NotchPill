@@ -27,6 +27,9 @@
 # you did not approve: the failure mode is always "you get asked normally".
 set -euo pipefail
 
+# What is written here can hold commands and prompts: keep it to this user.
+umask 077
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STATE_DIR="${HOME}/.notchpill"
 DECISION_DIR="${STATE_DIR}/decisions"
@@ -124,6 +127,7 @@ SESSION_ID="$(json session_id)"
 REQUEST_ID="${NOTCHPILL_REQUEST_ID:-$(/usr/bin/python3 -c 'import uuid; print(uuid.uuid4().hex)')}"
 
 mkdir -p "$DECISION_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 DECISION_FILE="${DECISION_DIR}/${REQUEST_ID}.json"
 # A verdict that arrives after we have given up would otherwise sit here
 # forever, and the next run of this request id would read a stale answer.
@@ -143,29 +147,30 @@ export NOTCHPILL_PERMISSION_JSON="$INPUT"
 # --- Wait for the answer. ----------------------------------------------------
 # Polled rather than blocked on: this has to give up on its own schedule, and
 # a missed peek must cost you one ordinary prompt, not a wedged agent.
+# Only an answer that names this request counts, whatever the file is called.
+decision() {
+  /usr/bin/python3 -c '
+import json, sys
+try:
+    root = json.load(open(sys.argv[1]))
+    if root.get("requestId") == sys.argv[2]:
+        print(root.get(sys.argv[3], "") or "")
+except Exception:
+    pass
+' "$DECISION_FILE" "$REQUEST_ID" "$1" 2>/dev/null || true
+}
+
 DEADLINE=$(( $(date +%s) + WAIT_SECONDS ))
 VERDICT=""
 while [[ "$(date +%s)" -lt "$DEADLINE" ]]; do
   if [[ -f "$DECISION_FILE" ]]; then
-    VERDICT="$(/usr/bin/python3 -c '
-import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get("verdict", ""))
-except Exception:
-    pass
-' "$DECISION_FILE" 2>/dev/null || true)"
+    VERDICT="$(decision verdict)"
     [[ -n "$VERDICT" ]] && break
   fi
   sleep 0.2
 done
 
-REASON="$(/usr/bin/python3 -c '
-import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get("reason", "") or "")
-except Exception:
-    pass
-' "$DECISION_FILE" 2>/dev/null || true)"
+REASON="$(decision reason)"
 
 case "$VERDICT" in
   allow) ;;

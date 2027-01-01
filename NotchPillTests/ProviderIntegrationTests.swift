@@ -661,7 +661,7 @@ struct TerminalDirectDeliveryTests {
         #expect(!TerminalDirectDelivery.canRepresent(""))
         #expect(!TerminalDirectDelivery.canRepresent("two\nlines"))
         #expect(TerminalDirectDelivery.cmuxScript(
-            text: "two\nlines", directory: "/tmp", appendReturn: true) == nil)
+            text: "two\nlines", terminalId: "T1", appendReturn: true) == nil)
     }
 
     /// A quote in a reply would otherwise end the string early and turn the
@@ -670,38 +670,29 @@ struct TerminalDirectDeliveryTests {
         #expect(TerminalDirectDelivery.escaped(#"say "hi""#) == #"say \"hi\""#)
         #expect(TerminalDirectDelivery.escaped(#"back\slash"#) == #"back\\slash"#)
         let script = try? #require(TerminalDirectDelivery.cmuxScript(
-            text: #"say "hi""#, directory: "/tmp", appendReturn: true))
+            text: #"say "hi""#, terminalId: "T1", appendReturn: true))
         #expect(script?.contains(#"input text "say \"hi\"" to target"#) == true)
     }
 
-    /// Writing a reply into the wrong agent is worse than a flicker, so an
-    /// ambiguous match has to decline rather than pick one.
-    @Test func refusesAmbiguousTargets() throws {
+    @Test func writesOnlyToTheNamedTerminal() throws {
         let script = try #require(TerminalDirectDelivery.cmuxScript(
-            text: "hi", directory: "/Users/me/project", appendReturn: true))
-        #expect(script.contains("if (count of found) is not 1 then return false"))
-        #expect(script.contains(#"working directory of cmuxTerminal is "/Users/me/project""#))
-    }
-
-    /// Without a directory it may only act when a single terminal exists.
-    @Test func withoutDirectoryRequiresASoleTerminal() throws {
-        let script = try #require(TerminalDirectDelivery.cmuxScript(
-            text: "hi", directory: nil, appendReturn: true))
-        #expect(script.contains("if (count of found) is not 1 then return false"))
-        #expect(!script.contains("working directory"))
+            text: "hi", terminalId: "T1", appendReturn: true))
+        #expect(script.contains(#"if id of target is "T1" then"#))
+        #expect(script.contains("return false"))
+        #expect(TerminalDirectDelivery.cmuxScript(text: "hi", terminalId: "", appendReturn: true) == nil)
     }
 
     /// The Return is a separate action, so a reply that should not submit
     /// must not carry one.
     @Test func submitsOnlyWhenAsked() throws {
         let withReturn = try #require(TerminalDirectDelivery.cmuxScript(
-            text: "hi", directory: "/tmp", appendReturn: true))
+            text: "hi", terminalId: "T1", appendReturn: true))
         // Two backslashes: AppleScript unescapes one, leaving Ghostty the
         // `\r` escape its own action parser expects. This is the exact string
         // verified end to end against a live cmux panel.
         #expect(withReturn.contains(##"perform action "text:\\r" on target"##))
         let without = try #require(TerminalDirectDelivery.cmuxScript(
-            text: "hi", directory: "/tmp", appendReturn: false))
+            text: "hi", terminalId: "T1", appendReturn: false))
         #expect(!without.contains("perform action"))
     }
 }
@@ -1309,16 +1300,6 @@ struct TerminalITermDeliveryTests {
         let cwds: [Int32: String] = [10: "/Users/me/one", 11: "/Users/me/one"]
         #expect(AgentSessionLocator.tty(forDirectory: "/Users/me/one", agent: "claude-code",
                                         in: table, workingDirectory: { cwds[$0] }) == nil)
-    }
-
-    /// Unlike cmux there is no "only one terminal open" fallback: a stray
-    /// Terminal window is ordinary, and a reply typed into someone's shell is
-    /// worse than a flicker.
-    @MainActor @Test func terminalDeclinesWithoutATTYRatherThanGuessing() {
-        let delivered = TerminalDirectDelivery.send(
-            text: "hello", bundleId: "com.apple.Terminal", directory: "/Users/me/one",
-            appendReturn: true, agent: "claude-code", resolveTTY: { _, _ in nil })
-        #expect(delivered == false)
     }
 }
 

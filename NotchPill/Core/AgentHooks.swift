@@ -7,16 +7,22 @@ import Foundation
 /// same button, and duplicating a `Process` launch is how two call sites drift.
 enum AgentHooks {
     /// Where each agent keeps the config the installer writes into, relative to
-    /// home. Detection is a substring check because that is exactly what the
-    /// installer's own `--status` does, and the two must agree.
+    /// home.
     nonisolated static let configPaths = [
         ".claude/settings.json",
         ".codex/config.toml",
         ".cursor/hooks.json",
     ]
 
+    /// The scripts NotchPill installs, by name. Merely mentioning NotchPill does
+    /// not count: that also matched other tools' hooks. This is only a hint for the
+    /// onboarding guide and diagnostics. The installer checks each command fully
+    /// before it removes anything, and its `--status` is the exact answer.
+    nonisolated static let hookPattern =
+        #"(^|[^A-Za-z0-9_-])(Scripts\\?/(claude-code-notify|claude-code-permission|codex-notify)|notchpill-(agent-question|agent-response-question|dev-ready-stop|dev-ready-subagent-stop))\.sh([^A-Za-z0-9_.-]|$)"#
+
     nonisolated static func isInstalled(inConfig contents: String) -> Bool {
-        contents.range(of: "notchpill", options: .caseInsensitive) != nil
+        contents.range(of: hookPattern, options: .regularExpression) != nil
     }
 
     /// True when *any* agent is wired up. Not all three — most people use one,

@@ -75,6 +75,18 @@ struct CalendarEvent: Equatable {
 }
 
 /// A transient "task finished" ping from a terminal, IDE, or automation hook.
+/// The process an alert came from, as its hook saw it. A reply goes to this
+/// process or nowhere: a tab outlives its agent, so the tab alone proves nothing.
+struct AgentOrigin: Equatable, Codable, Sendable {
+    var pid: Int32
+    /// `ps -o lstart=` in UTC. Process ids are reused; an id and its start
+    /// time together are not.
+    var started: String
+    var tmuxSocket: String?
+    var tmuxPane: String?
+    var cmuxSurface: String?
+}
+
 struct DevReadyAlert: Equatable, Codable, Identifiable {
     var id: String
     var title: String
@@ -119,6 +131,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
     /// field. Set for finished peeks, where there is no question but there is
     /// still something you are replying *to*.
     var agentMessage: String?
+    /// Where a reply has to go. nil from a hook that doesn't record it.
+    var origin: AgentOrigin?
     /// How many completions this row stands for.
     ///
     /// A session and each of its subagents send their own `finished` signal, so
@@ -329,7 +343,8 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         eventId: String? = nil,
         subagentId: String? = nil,
         toolName: String? = nil,
-        turnId: String? = nil
+        turnId: String? = nil,
+        origin: AgentOrigin? = nil
     ) {
         self.id = id
         self.title = title
@@ -351,13 +366,14 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         self.subagentId = Self.normalized(subagentId)
         self.toolName = Self.normalized(toolName)
         self.turnId = Self.normalized(turnId)
+        self.origin = origin
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, subtitle, source, agent, bundleId, kind, message, createdAt, sessionId
         case answerSpec = "answers", deliverySpec = "delivery"
         case requestId, permissionPayload = "permission"
-        case groupedCount, eventId, subagentId, toolName, turnId
+        case groupedCount, eventId, subagentId, toolName, turnId, origin
     }
 
     /// Blank/whitespace-only ids are the same as absent — the shell writers omit
@@ -396,6 +412,7 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         toolName = Self.normalized(try? c.decode(String.self, forKey: .toolName))
         turnId = Self.normalized(try? c.decode(String.self, forKey: .turnId))
         groupedCount = try? c.decode(Int.self, forKey: .groupedCount)
+        origin = try? c.decode(AgentOrigin.self, forKey: .origin)
     }
 
     /// Normalises a JSON `createdAt` (number or numeric string) to epoch seconds.
@@ -547,6 +564,27 @@ struct DevReadyAlert: Equatable, Codable, Identifiable {
         "com.openai.codex", "com.openai.chat",          // Codex / ChatGPT
         "com.todesktop.230313mzl4w4u92",                // Cursor
     ]
+
+    /// Whether the app is the agent itself, rather than one showing a terminal the
+    /// agent runs in. Claude Code in Cursor's terminal has Cursor's bundle id too.
+    var isFromItsOwnApp: Bool {
+        guard let bundleId = bundleId?.trimmingCharacters(in: .whitespaces),
+              Self.desktopAgentBundleIds.contains(bundleId),
+              agent != nil else { return false }  // `source` only names the app it was in.
+        switch knownAgent {
+        case .codex: return bundleId.hasPrefix("com.openai.")
+        case .cursor: return !bundleId.hasPrefix("com.openai.") && !isSubagentCompletion
+        // An agent we don't know could be any program in the app's terminal.
+        case .claudeCode, .openCode, nil: return false
+        }
+    }
+
+    /// Cursor's sub-agents now report as "cursor", so the agent name no longer
+    /// sets them apart from the chat you would be replying to. A sub-agent without
+    /// an id still says so in its subtitle, which a reminder puts after the task.
+    private var isSubagentCompletion: Bool {
+        subagentId != nil || subtitle?.lowercased().contains("subagent finished") == true
+    }
 
     /// Whether delivering a reply also sends it.
     ///
@@ -782,18 +820,19 @@ extension DevReadyAlert {
 
     /// Folds `other` into this row, keeping this row's identity so anything
     /// already pointing at it — dismissal, pinning, the focus tap — still
-    /// resolves. Carries the newest timestamp so ordering stays honest.
+    /// resolves. Carries the newest timestamp so ordering stays honest, and
+    /// the newest session together with its own message, even when that is still
+    /// missing, so a reply never goes to one agent under another's words.
     func folding(_ other: DevReadyAlert) -> DevReadyAlert {
         var merged = self
         merged.groupedCount = completionCount + other.completionCount
         merged.stackDate = stackDate ?? createdAt ?? 0
-        if let theirs = other.createdAt, theirs > (createdAt ?? 0) {
-            merged.createdAt = theirs
-        }
-        // The newest message is the one worth showing; an older one is history.
-        if let message = other.agentMessage, !message.isEmpty {
-            merged.agentMessage = message
-        }
+        guard (other.createdAt ?? .infinity) >= (createdAt ?? 0) else { return merged }
+        merged.createdAt = other.createdAt ?? createdAt
+        merged.bundleId = other.bundleId
+        merged.origin = other.origin
+        merged.sessionId = other.sessionId
+        merged.agentMessage = other.agentMessage
         return merged
     }
 

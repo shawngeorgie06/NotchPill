@@ -1,16 +1,26 @@
 import AppKit
 
-/// Delivers a typed reply into a CLI agent's terminal: focus the terminal app,
-/// paste the text, press Return, then restore the clipboard. Targeting policy
-/// and precondition checks are pure (unit-tested); the CGEvent posting + timing
-/// are validated manually.
 enum ReplyError: Error, Equatable {
     case emptyText, noTarget, targetNotRunning, accessibilityDenied
     /// The target app never became frontmost within the focus window, so the
     /// paste was aborted rather than fired into whatever else was focused.
     case focusTimeout
+    /// The agent that asked is gone, or its terminal can't be told for certain.
+    /// Nothing was sent.
+    case sessionNotFound
+    /// macOS won't let NotchPill control the terminal. Nothing was sent.
+    case automationDenied
+    /// The text went in, but the session stopped being in front before Return.
+    case focusLostBeforeReturn
+    /// Delivery broke part-way, so the text may or may not have arrived.
+    case deliveryFailed
 }
 
+/// Delivers a reply to the agent process that asked (`AgentOrigin`). In a terminal
+/// that can name its sessions the agent's own one is found first, and a reply with
+/// no certain match is refused; other apps get a paste into their front window.
+/// Everything that touches the system goes through `Effects`, so the order of steps
+/// is unit-tested; the key events themselves are validated manually.
 enum TerminalReplyInjector {
     /// Traces the whole delivery path (NOTCHPILL_LOG_REPLY=1). Every failure mode
     /// here — a denied TCC grant, a target that isn't running, a focus handoff
@@ -60,13 +70,76 @@ enum TerminalReplyInjector {
         case keystrokes
     }
 
-    /// Sends `text` to `bundleId`'s frontmost window.
+    /// Everything on the clipboard: for each item, its data by type.
+    typealias ClipboardContents = [[String: Data]]
+
+    /// The system calls a delivery makes, replaceable in tests. Whatever can be
+    /// slow is async, so a terminal that doesn't answer never freezes the notch.
+    @MainActor
+    struct Effects {
+        var frontmost: @MainActor () -> String? = {
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        }
+        var activate: @MainActor (String) -> Void = { AppActivator.activate(bundleId: $0) }
+        var clipboard: @MainActor () -> ClipboardContents = {
+            (NSPasteboard.general.pasteboardItems ?? []).map { item in
+                Dictionary(item.types.compactMap { type in item.data(forType: type).map { (type.rawValue, $0) } },
+                           uniquingKeysWith: { first, _ in first })
+            }
+        }
+        /// Goes up with every change to the clipboard, whoever makes it.
+        var clipboardVersion: @MainActor () -> Int = { NSPasteboard.general.changeCount }
+        var setClipboard: @MainActor (String) -> Void = { text in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        var restoreClipboard: @MainActor (ClipboardContents) -> Void = { contents in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects(contents.filter { !$0.isEmpty }.map { types in
+                let item = NSPasteboardItem()
+                for (type, data) in types { item.setData(data, forType: .init(type)) }
+                return item
+            })
+        }
+        var pressPaste: @MainActor () -> Void = { postCommandV() }
+        var type: @MainActor (String) -> Void = { postCharacters($0) }
+        var pressReturn: @MainActor () -> Void = { postReturn() }
+        var sleep: @MainActor (TimeInterval) async -> Void = { seconds in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+        var script: TerminalSessionTarget.Script = { await TerminalScriptResult.run($0) }
+        /// Runs tmux, with optional stdin; nil when it is missing or fails.
+        var tmux: @MainActor ([String], Data?) async -> String? = { arguments, input in
+            guard let tmux = TmuxLocator.executable() else { return nil }
+            return await tool(tmux, arguments, input: input)
+        }
+        /// One process, as `AgentOrigin.presence` reads it.
+        var process: @MainActor (Int32) async -> String? = { pid in
+            await tool("/usr/bin/env", AgentOrigin.processArguments(pid: pid))
+        }
+        /// The app a process runs under.
+        var hostApp: @MainActor (Int32) async -> String? = { pid in
+            guard let table = await tool("/bin/ps", ["-eo", "pid=,ppid=,args="]) else { return nil }
+            return AgentSessionLocator.bundleId(walkingUpFrom: pid, in: AgentSessionLocator.parse(table))
+        }
+
+        private static func tool(_ path: String, _ arguments: [String], input: Data? = nil) async -> String? {
+            let result = try? await ProcessRunner.run(executableURL: URL(fileURLWithPath: path),
+                                                      arguments: arguments, input: input, timeout: 2)
+            return result.map { String(decoding: $0.stdout, as: UTF8.self) }
+        }
+    }
+
+    /// The delivery in progress. Replies go one at a time: two at once would
+    /// fight over the clipboard and the front window.
+    @MainActor private static var lastDelivery: Task<Void, Never>?
+
+    /// Sends `text` to the agent an alert came from.
     ///
-    /// The synchronous return reports **pre-flight** failures only (`validate`)
-    /// — Phase 1's `performReply` and Phase 2's `performAnswer` both rely on
-    /// `nil` meaning "accepted". Failures that can only be discovered later (the
-    /// target never taking focus) are reported through `completion`, which fires
-    /// at most once and only for the async outcome.
+    /// The synchronous return reports **pre-flight** failures only (`validate`);
+    /// `nil` means "accepted". Everything found out later, including that the
+    /// agent is gone, comes through `completion`, which fires exactly once for
+    /// an accepted reply.
     /// - Parameter returnFocus: hand focus back to whatever was frontmost when
     ///   the reply was sent. The target *has* to take focus to receive the
     ///   paste, so this cannot mean "never leave" — it means "come straight
@@ -76,122 +149,229 @@ enum TerminalReplyInjector {
     @discardableResult
     static func send(text: String, bundleId: String?, appendReturn: Bool = true,
                      delivery: Delivery = .paste, returnFocus: Bool = false,
-                     directory: String? = nil, agent: String? = nil,
-                     completion: ((ReplyError?) -> Void)? = nil) -> ReplyError? {
+                     origin: AgentOrigin?, isAgentsOwnApp: Bool,
+                     completion: @escaping @MainActor (ReplyError?) -> Void) -> ReplyError? {
         let app = (bundleId?.isEmpty == false)
             ? NSRunningApplication.runningApplications(withBundleIdentifier: bundleId!).first
             : nil
         let granted = AccessibilityAuthorization.isGranted
         log("send text=\(text.debugDescription) bundleId=\(bundleId ?? "nil") "
             + "appRunning=\(app != nil) accessibilityGranted=\(granted) appendReturn=\(appendReturn)")
-        log("frontmost at entry=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil")")
         if let err = validate(text: text, bundleId: bundleId,
                               isRunning: app != nil,
                               accessibilityGranted: granted) {
             log("REJECTED pre-flight: \(err)")
             return err
         }
-        guard let app else { log("REJECTED: app vanished"); return .targetNotRunning }
-
-        // Preferred when the terminal supports it: writes into the panel
-        // directly, so focus never moves and there is no flicker to return
-        // from. Falls through to the paste path whenever it declines.
-        if TerminalDirectDelivery.send(text: text, bundleId: bundleId,
-                                       directory: directory,
-                                       appendReturn: appendReturn,
-                                       agent: agent) {
-            completion?(nil)
-            return nil
-        }
-
-        // Keystroke delivery never touches the clipboard — nothing to save or
-        // restore, and no window where the user's clipboard holds our payload.
-        let pb = NSPasteboard.general
-        let saved = (delivery == .paste) ? pb.string(forType: .string) : nil
-        if delivery == .paste {
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-        }
-
-        let targetBundleId = bundleId ?? ""
-        // Captured before activation, or it would just be the target.
-        // NotchPill itself is an accessory app and never frontmost, so this is
-        // the real app the user was looking at.
-        let previousApp = returnFocus
-            ? NSWorkspace.shared.frontmostApplication?.bundleIdentifier : nil
-        // `app.activate()` alone reports success without moving focus when the
-        // caller is a background accessory app, which is what NotchPill always
-        // is. Every reply then hit the abort below and nothing was ever sent.
-        AppActivator.activate(bundleId: targetBundleId)
-
-        let restoreClipboard = {
-            guard delivery == .paste else { return }
-            pb.clearContents()
-            if let saved { pb.setString(saved, forType: .string) }
-        }
-
-        // Condition-based wait: only paste once the target is actually the
-        // frontmost app, so a slow cross-app switch never drops the paste into
-        // whatever happened to be focused. On timeout we *abort* — never
-        // blind-fire: a stray ⏎ into a frontmost modal confirms its default button.
-        // 125 × 20ms ≈ 2.5s. Generous on purpose: exceeding this now *discards*
-        // the send rather than firing it blind, and the case this feature exists
-        // for — the terminal is on another Space — routinely costs more than the
-        // 600ms that was fine back when overrunning it was harmless.
-        waitUntilFrontmost(targetBundleId, attemptsLeft: 125) { becameFrontmost in
-            guard becameFrontmost else {
-                log("ABORT: \(targetBundleId) never became frontmost "
-                    + "(still \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"))")
-                restoreClipboard()
-                completion?(.focusTimeout)
-                return
-            }
-            let settle: TimeInterval
-            switch delivery {
-            case .paste:
-                log("focused \(targetBundleId) — posting ⌘V")
-                postCommandV()
-                settle = pasteToReturn
-            case .keystrokes:
-                log("focused \(targetBundleId) — typing \(text.debugDescription) as key events")
-                postCharacters(text)
-                settle = keystrokeToReturn
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + settle) {
-                if appendReturn { log("posting ⏎"); postReturn() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-                    restoreClipboard()
-                    log("done — clipboard restored")
-                    // After the ⏎, never before: taking focus away mid-paste
-                    // would drop the rest of the reply into the wrong window.
-                    if let previousApp, previousApp != targetBundleId {
-                        log("returning focus to \(previousApp)")
-                        AppActivator.activate(bundleId: previousApp)
-                    }
-                    completion?(nil)
-                }
-            }
+        let previous = lastDelivery
+        lastDelivery = Task { @MainActor in
+            await previous?.value
+            let error = await deliver(text: text, bundleId: bundleId ?? "", appendReturn: appendReturn,
+                                      delivery: delivery, returnFocus: returnFocus, origin: origin,
+                                      isAgentsOwnApp: isAgentsOwnApp, effects: Effects())
+            log(error.map { "FAILED: \($0)" } ?? "delivered")
+            completion(error)
         }
         return nil
     }
 
-    /// Polls (every 20ms, up to `attemptsLeft`) until `bundleId` is frontmost,
-    /// then runs `body(true)`. Once attempts are exhausted it runs `body(false)`
-    /// so the caller can abort — it never assumes focus it didn't observe.
+    /// Everything after the pre-flight checks. nil when the reply went in.
     @MainActor
-    private static func waitUntilFrontmost(_ bundleId: String, attemptsLeft: Int,
-                                           then body: @escaping (Bool) -> Void) {
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleId {
-            body(true)
-            return
+    static func deliver(text: String, bundleId: String, appendReturn: Bool, delivery: Delivery,
+                        returnFocus: Bool, origin: AgentOrigin?, isAgentsOwnApp: Bool,
+                        effects: Effects) async -> ReplyError? {
+        let target: TerminalSessionTarget
+        switch await TerminalSessionTarget.resolve(bundleId: bundleId, origin: origin,
+                                                  isAgentsOwnApp: isAgentsOwnApp, effects: effects) {
+        case .failure(let error): return error
+        case .success(let found): target = found
         }
-        if attemptsLeft <= 0 {
-            body(false)
-            return
+        if case .tmux(let socket, let pane) = target {
+            return await sendToTmux(text: text, socket: socket, pane: pane, appendReturn: appendReturn,
+                                    delivery: delivery, origin: origin, effects: effects)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
-            waitUntilFrontmost(bundleId, attemptsLeft: attemptsLeft - 1, then: body)
+
+        // Preferred: writes into the session without moving focus. Only for
+        // pasted text, because these commands paste and a prompt that waits
+        // for a key press ignores a paste.
+        if delivery == .paste, target != .app, let origin {
+            switch await TerminalDirectDelivery.send(text: text, to: target, from: origin,
+                                                     appendReturn: appendReturn, script: effects.script) {
+            case .delivered: return nil
+            case .failed(let error): return error
+            case .unsupported: break
+            }
         }
+
+        // Captured before activation, or it would just be the target.
+        // NotchPill itself is an accessory app and never frontmost, so this is
+        // the real app the user was looking at.
+        let previousApp = returnFocus ? effects.frontmost() : nil
+
+        if let source = target.focusScript {
+            switch await effects.script(source) {
+            case .value("true"): break
+            case .denied: return .automationDenied
+            case .value, .failed: return .sessionNotFound
+            }
+        }
+        // `app.activate()` alone reports success without moving focus when the
+        // caller is a background accessory app, which is what NotchPill always
+        // is. Every reply then hit the abort below and nothing was ever sent.
+        effects.activate(bundleId)
+
+        // Condition-based wait: only paste once the target is actually in
+        // front, so a slow cross-app switch never drops the paste into whatever
+        // happened to be focused. On timeout we *abort* — never blind-fire: a
+        // stray ⏎ into a frontmost modal confirms its default button.
+        // 125 × 20ms ≈ 2.5s. Generous on purpose: a terminal on another Space
+        // routinely costs more than 600ms, and overrunning this discards the send.
+        for _ in 0..<125 where effects.frontmost() != bundleId { await effects.sleep(0.02) }
+        // Then briefly for the tab itself, which can switch a moment later. The
+        // deadline is for a terminal that takes seconds over each answer. It stops
+        // new tries only: a slow answer is followed by fresh checks, so it can be used.
+        let deadline = Date().addingTimeInterval(3)
+        var saved: (contents: ClipboardContents, version: Int)?
+        var ready = Readiness.elsewhere
+        for attempt in 0..<10 where attempt == 0 || Date() < deadline {
+            // Reading the clipboard can be slow, as the app that owns it may have
+            // to produce the data, so it comes before the check, not after.
+            if delivery == .paste, saved?.version != effects.clipboardVersion() {
+                let version = effects.clipboardVersion()
+                saved = (effects.clipboard(), version)
+            }
+            ready = await readiness(of: target, bundleId: bundleId, origin: origin, effects: effects)
+            // Something copied meanwhile would be lost by pasting now.
+            let copied = saved.map { $0.version != effects.clipboardVersion() } ?? false
+            if ready == .ready, copied { ready = .elsewhere }
+            guard ready == .elsewhere, effects.frontmost() == bundleId else { break }
+            await effects.sleep(0.05)
+        }
+        switch ready {
+        case .ready: break
+        case .agentGone: return .sessionNotFound
+        case .denied: return .automationDenied
+        case .elsewhere:
+            log("ABORT: \(bundleId) not ready (front: \(effects.frontmost() ?? "nil"))")
+            return .focusTimeout
+        }
+
+        // Nothing below may wait between `readiness` and the key press.
+        var restore: (contents: ClipboardContents, version: Int)?
+        switch delivery {
+        case .paste:
+            effects.setClipboard(text)
+            restore = saved.map { ($0.contents, effects.clipboardVersion()) }
+            effects.pressPaste()
+            await effects.sleep(pasteToReturn)
+        case .keystrokes:
+            // Never touches the clipboard — nothing to save or restore.
+            effects.type(text)
+            await effects.sleep(keystrokeToReturn)
+        }
+
+        var failure: ReplyError?
+        if appendReturn {
+            // Focus can move during that pause, and a Return in another window
+            // would press whatever button is waiting there.
+            switch await readiness(of: target, bundleId: bundleId, origin: origin, effects: effects) {
+            case .ready: effects.pressReturn()
+            case .agentGone: failure = .deliveryFailed
+            case .elsewhere, .denied: failure = .focusLostBeforeReturn
+            }
+        }
+        await effects.sleep(restoreDelay)
+        // Not when something was copied since: that is newer than what we saved.
+        if let restore, effects.clipboardVersion() == restore.version {
+            effects.restoreClipboard(restore.contents)
+        }
+        // After the ⏎, never before: taking focus away mid-paste would drop the
+        // rest of the reply into the wrong window. And only from the target, so
+        // a user who has already moved on is not pulled back.
+        if failure == nil, let previousApp, previousApp != bundleId, effects.frontmost() == bundleId {
+            log("returning focus to \(previousApp)")
+            effects.activate(previousApp)
+        }
+        return failure
+    }
+
+    // MARK: - Checks
+
+    private enum Readiness: Equatable { case ready, agentGone, elsewhere, denied }
+
+    /// Whether a key pressed now would reach the agent.
+    ///
+    /// Slowest first, so what the later ones find is fresh: asking for the front
+    /// tab can take seconds, long enough for the agent to quit. The front app is
+    /// last, as it is what decides where a key goes.
+    @MainActor
+    private static func readiness(of target: TerminalSessionTarget, bundleId: String,
+                                  origin: AgentOrigin?, effects: Effects) async -> Readiness {
+        var tab = Readiness.ready
+        if let front = target.frontSession {
+            switch await effects.script(front.script) {
+            case .value(front.expected): break
+            case .value, .failed: tab = .elsewhere
+            case .denied: tab = .denied
+            }
+        }
+        guard await isPresent(origin, effects: effects) else { return .agentGone }
+        guard tab == .ready else { return tab }
+        return effects.frontmost() == bundleId ? .ready : .elsewhere
+    }
+
+    /// True without an origin: `resolve` has already refused where one is needed.
+    @MainActor
+    private static func isPresent(_ origin: AgentOrigin?, effects: Effects) async -> Bool {
+        guard let origin else { return true }
+        return origin.presence(in: await effects.process(origin.pid)) != .gone
+    }
+
+    // MARK: - tmux
+
+    /// tmux writes to a pane by id, so no window has to be in front.
+    @MainActor
+    private static func sendToTmux(text: String, socket: String, pane: String, appendReturn: Bool,
+                                   delivery: Delivery, origin: AgentOrigin?,
+                                   effects: Effects) async -> ReplyError? {
+        @MainActor func tmux(_ arguments: [String], input: Data? = nil) async -> String? {
+            await effects.tmux(["-S", socket] + arguments, input)
+        }
+        // While someone scrolls back, tmux takes keys as scroll commands.
+        guard let mode = await tmux(["display-message", "-p", "-t", pane, "#{pane_in_mode}"]) else {
+            return .sessionNotFound
+        }
+        if mode.trimmingCharacters(in: .whitespacesAndNewlines) != "0",
+           await tmux(["send-keys", "-t", pane, "-X", "cancel"]) == nil {
+            return .sessionNotFound
+        }
+        switch delivery {
+        case .keystrokes:
+            guard await isPresent(origin, effects: effects) else { return .sessionNotFound }
+            // tmux reads a `;` at the end of an argument as the end of the command.
+            let safe = text.hasSuffix(";") ? text.dropLast() + "\\;" : text
+            guard await tmux(["send-keys", "-t", pane, "-l", "--", safe]) != nil else { return .deliveryFailed }
+        case .paste:
+            // Over stdin, so the reply never shows in the process list.
+            let buffer = "notchpill-reply"
+            guard await tmux(["load-buffer", "-b", buffer, "-"], input: Data(text.utf8)) != nil else {
+                return .sessionNotFound
+            }
+            guard await isPresent(origin, effects: effects) else {
+                _ = await tmux(["delete-buffer", "-b", buffer])
+                return .sessionNotFound
+            }
+            // `-p` brackets the paste when the program asked for that; `-d`
+            // drops the buffer, so the reply isn't left in tmux's history.
+            guard await tmux(["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]) != nil else {
+                _ = await tmux(["delete-buffer", "-b", buffer])
+                return .deliveryFailed
+            }
+        }
+        guard appendReturn else { return nil }
+        await effects.sleep(delivery == .paste ? pasteToReturn : keystrokeToReturn)
+        guard await isPresent(origin, effects: effects) else { return .deliveryFailed }
+        return await tmux(["send-keys", "-t", pane, "Enter"]) == nil ? .deliveryFailed : nil
     }
 
     // MARK: - CGEvent posting (virtual keycodes: v = 9, return = 36)

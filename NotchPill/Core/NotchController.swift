@@ -1461,18 +1461,6 @@ final class NotchController {
     /// the process tree is walked instead — see `AgentSessionLocator`. Collapse
     /// the pill either way: leaving it hovering over the window you just asked
     /// to see defeats the purpose.
-    /// The working directory of the live session an alert belongs to.
-    ///
-    /// A peek carries no directory of its own, but the agents card has already
-    /// scanned for exactly this — and focus-free delivery needs it to tell one
-    /// terminal panel from another.
-    private func directoryForSession(_ sessionId: String?) -> String? {
-        guard let sessionId, !sessionId.isEmpty else { return nil }
-        return state.agentSessions.first {
-            $0.id == sessionId || $0.locatorId == sessionId
-        }?.directory
-    }
-
     private func focusAgentSession(_ session: AgentSession) {
         // Logged at entry, before anything can go wrong. Without this, "the tap
         // did nothing" and "the tap never reached here" read identically from
@@ -1553,7 +1541,8 @@ final class NotchController {
             guard let message = await agentSessions.lastAgentMessage(sessionId: sessionId)
             else { return }
             await MainActor.run {
-                self.state.setAgentMessage(message, forAlert: alert.id)
+                self.state.setAgentMessage(message, forAlert: alert.id, session: sessionId,
+                                           subagent: alert.subagentId)
             }
         }
     }
@@ -2253,29 +2242,49 @@ final class NotchController {
             state.setReplyError("\(terminal) isn't running")
         case .focusTimeout:
             state.setReplyError("Couldn't focus \(terminal) — nothing was sent")
+        case .sessionNotFound:
+            state.setReplyError("Couldn't find this agent in \(terminal) — nothing was sent")
+        case .automationDenied:
+            state.setReplyError("Allow NotchPill to control \(terminal) in System Settings › "
+                                + "Privacy & Security › Automation — nothing was sent")
+        case .focusLostBeforeReturn:
+            state.setReplyError("Typed into \(terminal) but not submitted — press Return there")
+        case .deliveryFailed:
+            state.setReplyError("Couldn't confirm it reached \(terminal) — check there before resending")
         case .emptyText, .noTarget:
             state.setReplyError(failCopy)
         }
     }
 
+    /// Reopens the composer to show why a reply didn't go in. A reply being
+    /// written to another agent stays as it is: the error names its own agent there.
+    private func surfaceLateError(_ err: ReplyError, alert: DevReadyAlert, draft: String?,
+                                  grantCopy: String, failCopy: String) {
+        if let open = state.replyCompose, open.targetAlert.id != alert.id {
+            showReplyError(err, alert: alert, grantCopy: grantCopy, failCopy: failCopy)
+            if let message = state.replyCompose?.errorText { state.setReplyError("\(alert.title): \(message)") }
+            return
+        }
+        state.beginReply(to: alert)
+        if let draft { state.updateReplyDraft(draft) }
+        showReplyError(err, alert: alert, grantCopy: grantCopy, failCopy: failCopy)
+    }
+
     private func performReply(alert: DevReadyAlert, text: String) {
-        let late: (ReplyError?) -> Void = { [weak self] err in
+        let late: @MainActor (ReplyError?) -> Void = { [weak self] err in
             guard let self, let err else { return }
             // The composer was closed optimistically on the synchronous accept —
             // reopen it with the draft restored so the failure is visible and
             // the user can retry rather than assume the reply landed.
-            self.state.beginReply(to: alert)
-            self.state.updateReplyDraft(text)
-            self.showReplyError(err, alert: alert,
-                                grantCopy: "Grant Accessibility to send replies",
-                                failCopy: "Couldn't send reply")
+            self.surfaceLateError(err, alert: alert, draft: text,
+                                  grantCopy: "Grant Accessibility to send replies",
+                                  failCopy: "Couldn't send reply")
         }
         if let err = TerminalReplyInjector.send(
             text: text, bundleId: alert.bundleId,
             appendReturn: alert.submitsOnDelivery,
             returnFocus: AppSettings.shared.returnFocusAfterReply,
-            directory: directoryForSession(alert.sessionId),
-            agent: alert.agent,
+            origin: alert.origin, isAgentsOwnApp: alert.isFromItsOwnApp,
             completion: late) {
             showReplyError(err, alert: alert,
                            grantCopy: "Grant Accessibility to send replies",
@@ -2312,12 +2321,10 @@ final class NotchController {
         }
         // A tapped answer has no open composer; open one so an error is visible
         // and the user can retry by typing. Mirrors performReply's error surface.
-        let surface: (ReplyError) -> Void = { [weak self] err in
-            guard let self else { return }
-            self.state.beginReply(to: alert)
-            self.showReplyError(err, alert: alert,
-                                grantCopy: "Grant Accessibility to answer",
-                                failCopy: "Couldn't send answer")
+        let surface: @MainActor (ReplyError) -> Void = { [weak self] err in
+            self?.surfaceLateError(err, alert: alert, draft: nil,
+                                   grantCopy: "Grant Accessibility to answer",
+                                   failCopy: "Couldn't send answer")
         }
         // Key events by default: a TUI permission prompt selects on keypress, and
         // a bracketed paste lands in its composer instead. An agent that wants
@@ -2327,6 +2334,7 @@ final class NotchController {
                                                 appendReturn: answer.appendsReturn,
                                                 delivery: alert.answerDelivery,
                                                 returnFocus: AppSettings.shared.returnFocusAfterReply,
+                                                origin: alert.origin, isAgentsOwnApp: alert.isFromItsOwnApp,
                                                 completion: { err in if let err { surface(err) } }) {
             surface(err)
             return

@@ -79,7 +79,13 @@ struct PermissionDecision: Equatable {
         PrivateStore.makeDirectory(directory)
         let final = Self.file(for: requestId, home: home)
         let staging = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
-        try encoded().write(to: staging)
+        // Private from the moment it exists: a decision can quote a plan or a
+        // command, and the default would let any account on this Mac read it.
+        guard FileManager.default.createFile(atPath: staging.path, contents: try encoded(),
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: staging.path])
+        }
+        defer { try? FileManager.default.removeItem(at: staging) }
         _ = try? FileManager.default.removeItem(at: final)
         try FileManager.default.moveItem(at: staging, to: final)
     }

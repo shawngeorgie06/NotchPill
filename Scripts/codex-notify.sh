@@ -28,8 +28,14 @@
 #     docs/CODEX-HOOK.md.
 set -euo pipefail
 
+# What is written here can hold commands and prompts: keep it to this user.
+umask 077
+
 EVENT="${1:-Stop}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=notchpill-dedup.sh
+source "$ROOT/Scripts/notchpill-dedup.sh"
+notchpill_find_agent codex
 
 INPUT="$(cat 2>/dev/null || true)"
 
@@ -163,6 +169,10 @@ if [[ "$EVENT" == "SubagentStop" ]]; then
   export NOTCHPILL_SUBAGENT_ID="$(json_field agent_id)"
   AGENT_NAME="$(json_field agent_type)"
 fi
+
+# A copy of an approval saved by an older version was readable by other accounts.
+chmod 600 "${HOME}/.notchpill/codex-permission-payload.json" 2>/dev/null || true
+
 case "$EVENT" in
   PermissionRequest)
     # Codex's PermissionRequest payload has not been captured from a live
@@ -212,6 +222,7 @@ case "$EVENT" in
       DUMP="${HOME}/.notchpill/codex-permission-payload.json"
       if [[ ! -f "$DUMP" ]]; then
         mkdir -p "${HOME}/.notchpill" 2>/dev/null \
+          && chmod 700 "${HOME}/.notchpill" 2>/dev/null \
           && printf '%s' "$INPUT" > "$DUMP" 2>/dev/null || true
       fi
     fi

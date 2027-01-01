@@ -410,11 +410,22 @@ final class NotchState: ObservableObject {
     /// Updates the live composer too: the peek and the composer hold separate
     /// copies of the alert, and updating only the peek left the field with
     /// nothing above it — which is the bug this exists to fix.
-    func setAgentMessage(_ message: String, forAlert id: String) {
-        guard let index = devReadyAlerts.firstIndex(where: { $0.id == id }),
-              devReadyAlerts[index].agentMessage == nil else { return }
+    ///
+    /// Matched on the session as well, because the alert may have been folded
+    /// into another row, or another session's alert into its row, meanwhile.
+    /// A session's sub-agents have rows of their own, so they must match too.
+    func setAgentMessage(_ message: String, forAlert id: String, session: String? = nil,
+                         subagent: String? = nil) {
+        func matches(_ alert: DevReadyAlert) -> Bool {
+            guard alert.agentMessage == nil else { return false }
+            guard let session else { return alert.id == id }
+            return alert.sessionId == session && alert.subagentId == subagent
+                && (alert.id == id || alert.kind == .finished)
+        }
+        guard let index = devReadyAlerts.firstIndex(where: { $0.id == id && matches($0) })
+                ?? devReadyAlerts.firstIndex(where: matches) else { return }
         devReadyAlerts[index].agentMessage = message
-        if replyCompose?.targetAlert.id == id {
+        if let target = replyCompose?.targetAlert, target.id == devReadyAlerts[index].id, matches(target) {
             replyCompose?.targetAlert.agentMessage = message
         }
     }
