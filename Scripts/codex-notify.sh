@@ -44,7 +44,7 @@ json_field() {
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$INPUT" | jq -r --arg k "$key" '.[$k] // empty' 2>/dev/null || true
   else
-    printf '%s' "$INPUT" | /usr/bin/python3 -c "import json,sys
+    printf '%s' "$INPUT" | /usr/bin/python3 -I -c "import json,sys
 try: print(json.load(sys.stdin).get('$key','') or '')
 except Exception: pass" 2>/dev/null || true
   fi
@@ -70,7 +70,7 @@ SESSION_ID="$(json_field session_id)"
 # The session index names the conversation. A recent rollout message may be
 # a follow-up or injected by the host, so it cannot serve as the thread title.
 SESSION_TITLE="$(
-  /usr/bin/python3 - "${CODEX_HOME:-$HOME/.codex}/session_index.jsonl" "$SESSION_ID" <<'PY'
+  /usr/bin/python3 -I - "${CODEX_HOME:-$HOME/.codex}/session_index.jsonl" "$SESSION_ID" <<'PY'
 import json, re, sys
 title = ""
 try:
@@ -143,7 +143,7 @@ if [[ "$EVENT" == "Stop" && -z "$TURN_ID" ]]; then
     transcript="$(find "${CODEX_HOME:-$HOME/.codex}/sessions" -name "*-${SESSION_ID}.jsonl" -print -quit 2>/dev/null || true)"
   fi
   if [[ -r "$transcript" ]]; then
-    TURN_ID="$(/usr/bin/python3 - "$transcript" <<'PY'
+    TURN_ID="$(/usr/bin/python3 -I - "$transcript" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], "rb") as transcript:

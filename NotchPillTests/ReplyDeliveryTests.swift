@@ -556,6 +556,56 @@ struct CursorHookTests {
     }
 }
 
+@Suite("Hooks in someone else's project")
+struct ProjectFolderHookTests {
+    /// Hooks run in the agent's project folder. Without `-I`, Python loads a
+    /// `json.py` it finds there, so opening a project could run its code.
+    @Test func aProjectsOwnFilesAreNeverRun() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("notchpill-project-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let project = home.appendingPathComponent("project"), marker = home.appendingPathComponent("ran")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        for module in ["json", "uuid", "time", "pathlib"] {
+            try "open('\(marker.path)', 'w').close()\n"
+                .write(to: project.appendingPathComponent("\(module).py"), atomically: true, encoding: .utf8)
+        }
+        func run(_ script: String, _ arguments: [String], _ json: String) throws {
+            let process = Process(), input = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = [repositoryFile(script).path] + arguments
+            process.currentDirectoryURL = project
+            process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin"]
+            process.standardInput = input
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            input.fileHandleForWriting.write(Data(json.utf8))
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+        }
+        try run("Scripts/notify-notchpill.sh", ["Ready"], "")
+        try run("Scripts/claude-code-notify.sh", [],
+                #"{"hook_event_name":"Stop","session_id":"s","cwd":"/tmp/p"}"#)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        let signals = try FileManager.default.contentsOfDirectory(
+            atPath: home.appendingPathComponent(".notchpill/signals").path)
+        #expect(!signals.isEmpty)
+    }
+
+    @Test func everyScriptStartsPythonAlone() throws {
+        let scripts = try #require(FileManager.default.enumerator(at: repositoryFile("Scripts"), includingPropertiesForKeys: nil))
+        var calls = 0
+        for case let file as URL in scripts where file.pathExtension == "sh" {
+            for line in try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+            where line.contains("python3 -") {
+                calls += 1
+                #expect(line.contains("python3 -I "), "\(file.lastPathComponent): \(line)")
+            }
+        }
+        #expect(calls > 0)
+    }
+}
+
 @Suite("Feeding a command")
 struct ProcessInputTests {
     @Test func inputArrivesWhole() async throws {

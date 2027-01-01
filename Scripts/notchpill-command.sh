@@ -60,7 +60,7 @@ write_state() {
     ended_at="$(/bin/date +%s)"
     if ((status == 0)); then state="passed"; else state="failed"; fi
   fi
-  /usr/bin/python3 - "$file" "$command_id" "$title" "$executable" "$project" \
+  /usr/bin/python3 -I - "$file" "$command_id" "$title" "$executable" "$project" \
     "$source" "$bundle_id" "$terminal_tty" "$state" "$started_at" "$ended_at" \
     "$status" "$$" <<'PY'
 import json, os, pathlib, sys, tempfile, time
