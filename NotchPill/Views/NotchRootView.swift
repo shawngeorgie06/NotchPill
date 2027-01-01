@@ -482,28 +482,28 @@ struct NotchRootView: View {
             DevReadyPeekListView(
                 alerts: alerts,
                 actions: actions,
-                // The scroller must be given the same waiting allowance the window
-                // frame was sized with, or a "waiting for A + finished for B" pair
-                // squeezes the tall waiting row into a flat 42pt/row scroller while
-                // the window itself grows — you'd have to scroll the notch overlay
-                // to reach the answer buttons.
-                maxScrollHeight: alerts.count > 1
-                    ? NotchContentLayout.devReadyListHeight(rowCount: alerts.count)
-                        + NotchContentLayout.waitingExtraHeight(alerts: alerts)
-                    : nil,
+                maxScrollHeight: NotchContentLayout.peekViewportHeight(
+                    contentHeight: surfaceContentHeight, rowCount: alerts.count),
                 pinnedIDs: state.pinnedPeekIDs,
                 // The same measurement the window was sized with. Handing the
                 // row anything else is how a title ends up with a line limit
                 // computed for a width it is not being drawn at.
                 titleLines: NotchContentLayout
-                    .peekTitleLayout(metrics: metrics, alerts: alerts).lines
+                    .peekTitleLayout(metrics: metrics, alerts: alerts).lines,
+                reduceMotion: reduceMotion
             )
                 .frame(width: frameSize.width, height: surfaceContentHeight,
                        alignment: .top)
         }
         .frame(width: frameSize.width, height: frameSize.height, alignment: .top)
+        // Keep the contents, mask and surface on the same width and height
+        // curve when another notification changes the available canvas.
+        .animation(peekReplacementAnimation, value: frameSize)
+        .allowsHitTesting(!state.isDismissingDevReady)
+        .accessibilityHidden(state.isDismissingDevReady)
         .modifier(SurfaceReveal(progress: state.devReadyPresentation, reduceMotion: reduceMotion))
-        .animation(expandAnimation, value: state.devReadyPresentation)
+        .animation(reduceMotion ? NotchMotion.reducedReveal() : expandAnimation,
+                   value: state.devReadyPresentation)
     }
 }
 
@@ -532,7 +532,7 @@ struct ReplyComposeView: View {
     private var targetLabel: String {
         let a = compose.targetAlert
         let terminal = a.source ?? "Terminal"
-        return "→ \(a.title) · \(terminal)"
+        return "→ \(a.displayTitle) · \(terminal)"
     }
 
     var body: some View {

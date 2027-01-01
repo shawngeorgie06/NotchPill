@@ -65,8 +65,7 @@ extension NotchController {
                            maxLines: NotchContentLayout.titleMaxLines(scale: scale)),
                 origin: "dictation")
         }
-        // Hookless finished peeks. Emits the same title/subtitle/sessionId as the
-        // hooks, so DevReadyDedup collapses the pair when both are active.
+        // Hookless peeks share producer identities with their hook equivalents.
         transcripts.onDevReady = { [weak self] alert in self?.presentDevReady(alert, origin: "transcript") }
         cursorActivity.onDevReady = { [weak self] alert in self?.presentDevReady(alert, origin: "cursordb") }
         agentSessions.onUpdate = { [weak self] sessions in

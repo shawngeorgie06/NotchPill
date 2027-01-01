@@ -418,29 +418,53 @@ struct AlertOriginTests {
         for app in [terminal, "com.microsoft.VSCode", nil] { #expect(!own(app, "claude-code") && !own(app, nil)) }
     }
 
+    /// A Cursor sub-agent calls itself "cursor" too, but it is not the open chat.
+    @Test func aCursorSubagentIsNotTheApp() {
+        let known = DevReadyAlert(id: "a", title: "p", agent: "cursor", bundleId: cursor, subagentId: "child")
+        let unnamed = DevReadyAlert(id: "b", title: "p", subtitle: "subagent finished · done", agent: "cursor", bundleId: cursor)
+        for alert in [known, unnamed] {
+            #expect(!alert.isFromItsOwnApp)
+            #expect(!FollowUpReminder.makeReminder(from: alert).isFromItsOwnApp)
+        }
+    }
+
     @Test func foldingKeepsTheNewestAgentWithItsMessage() {
         for folded in [alert(at: 1, pid: 1).folding(alert(at: 2, pid: 2)),
                        alert(at: 2, pid: 2).folding(alert(at: 1, pid: 1))] {
             #expect(folded.origin?.pid == 2)
             #expect(folded.bundleId == "app.2")
             #expect(folded.agentMessage == "from 2")
+            // The row keeps its place in the stack while its contents move on.
+            #expect(folded.stackDate == (folded.id == "1" ? 1 : 2))
         }
     }
 
-    @MainActor @Test func aFoldedRowNeverShowsOneAgentsWordsOverAnothersReply() {
-        func alert(_ id: String, message: String?, at time: Double) -> DevReadyAlert {
-            DevReadyAlert(id: id, title: "p", createdAt: time, sessionId: "session-\(id)", agentMessage: message)
+    @MainActor @Test func aRowNeverShowsOneAgentsWordsOverAnothersReply() {
+        func alert(_ id: String, session: String, subagent: String? = nil, pid: Int32, message: String? = nil,
+                   at time: Double) -> DevReadyAlert {
+            DevReadyAlert(id: id, title: "p", createdAt: time, sessionId: session, agentMessage: message,
+                          subagentId: subagent, origin: AgentOrigin(pid: pid, started: started))
         }
         let state = NotchState()
-        state.enqueueDevReady([alert("a", message: "from a", at: 1), alert("b", message: nil, at: 2)])
-        #expect(state.devReadyAlerts.count == 1)
-        #expect(state.devReadyAlerts[0].sessionId == "session-b")
-        #expect(state.devReadyAlerts[0].agentMessage == nil)
-        // The row keeps a's id, so a late lookup for a must not land on it.
-        state.setAgentMessage("late a", forAlert: "a", session: "session-a")
-        #expect(state.devReadyAlerts[0].agentMessage == nil)
-        state.setAgentMessage("from b", forAlert: "b", session: "session-b")
-        #expect(state.devReadyAlerts[0].agentMessage == "from b")
+        state.enqueueDevReady([alert("child", session: "a", subagent: "sub", pid: 1, at: 1),
+                               alert("a1", session: "a", pid: 1, message: "old a", at: 2),
+                               alert("b", session: "b", pid: 2, at: 3),
+                               alert("a2", session: "a", pid: 3, at: 4)])
+        func row(_ id: String) -> DevReadyAlert? { state.devReadyAlerts.first { $0.id == id } }
+        // Only the same session folds: a2 into a1, with the process it now runs in.
+        #expect(state.devReadyAlerts.map(\.id) == ["child", "a1", "b"])
+        #expect(row("a1")?.origin?.pid == 3)
+        #expect(row("a1")?.agentMessage == nil)
+
+        state.setAgentMessage("new a", forAlert: "a2", session: "a")
+        #expect(row("a1")?.agentMessage == "new a")
+        #expect(row("child")?.agentMessage == nil)
+        // A late lookup for another session must not land on b's row.
+        state.setAgentMessage("late c", forAlert: "b", session: "c")
+        #expect(row("b")?.agentMessage == nil)
+        state.setAgentMessage("from b", forAlert: "b", session: "b")
+        #expect(row("b")?.agentMessage == "from b")
+        #expect(row("b")?.origin?.pid == 2)
     }
 
     @Test func aMalformedOriginDoesNotLoseTheAlert() throws {
@@ -482,6 +506,53 @@ struct AlertOriginTests {
         #expect(found.tmuxSocket == socket && found.tmuxPane == "%3" && found.cmuxSurface == "T1")
         let mode = try FileManager.default.attributesOfItem(atPath: stamp)[.posixPermissions] as? NSNumber
         #expect(mode?.intValue == 0o600)
+    }
+}
+
+@Suite("Cursor hooks")
+struct CursorHookTests {
+    /// The question's marker is per chat, and a finished sub-agent reports as
+    /// "cursor": both must still be private, and the sub-agent must stay apart.
+    @Test func whatTheyWriteIsPrivateAndKeepsSubagentsApart() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("notchpill-cursor-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let state = home.appendingPathComponent(".notchpill")
+        // Left readable by an older version.
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o755])
+        func mode(_ url: URL) throws -> Int? {
+            (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        }
+        func run(_ script: String, _ arguments: [String], _ json: String) throws {
+            let process = Process(), input = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = [repositoryFile(script).path] + arguments
+            process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"]
+            process.standardInput = input
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            input.fileHandleForWriting.write(Data(json.utf8))
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        try run("Scripts/cursor-hooks/notchpill-agent-question.sh", [], #"""
+        {"tool_name":"AskQuestion","tool_input":{"prompt":"Which one?"},"conversation_id":"c","generation_id":"g"}
+        """#)
+        #expect(try mode(state) == 0o700)
+        #expect(try mode(state.appendingPathComponent("pending/.recent-question-c")) == 0o600)
+
+        try run("Scripts/deliver-notchpill-pending.sh", ["subagent"], #"""
+        {"status":"completed","conversation_id":"c","generation_id":"g","subagent_type":"explore","task":"Look","summary":"Done"}
+        """#)
+        let signals = try FileManager.default.contentsOfDirectory(
+            at: state.appendingPathComponent("signals"), includingPropertiesForKeys: nil)
+        #expect(signals.count == 2)
+        for signal in signals { #expect(try mode(signal) == 0o600) }
+        let alerts = try signals.map { try JSONDecoder().decode(DevReadyAlert.self, from: Data(contentsOf: $0)) }
+        #expect(try #require(alerts.first { $0.subtitle == "Which one?" }).isFromItsOwnApp)
+        #expect(try !#require(alerts.first { $0.title == "Look" }).isFromItsOwnApp)
     }
 }
 

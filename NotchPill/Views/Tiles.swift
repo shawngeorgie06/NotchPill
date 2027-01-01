@@ -282,15 +282,17 @@ private struct SystemHUDBackground: View {
 struct DevReadyPeekListView: View {
     let alerts: [DevReadyAlert]
     let actions: NotchActions
-    /// When set, the row list scrolls inside this height (used for multiple agents).
+    /// The available space below the header, including wrapped row titles.
     var maxScrollHeight: CGFloat?
     var pinnedIDs: Set<String> = []
     /// Measured line counts, keyed by alert id — see `peekTitleLayout`.
     var titleLines: [String: Int] = [:]
+    let reduceMotion: Bool
 
     private var orderedAlerts: [DevReadyAlert] { DevReadyAlert.focusOrdered(alerts) }
     private var focusedAlert: DevReadyAlert? { orderedAlerts.first }
     private var queuedCount: Int { max(0, orderedAlerts.count - 1) }
+    private static let reflowDuration: TimeInterval = 0.14
 
     var body: some View {
         VStack(spacing: 0) {
@@ -314,38 +316,63 @@ struct DevReadyPeekListView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, 6)
+                .frame(height: NotchContentLayout.devReadyHeaderHeight, alignment: .top)
+                .transition(.identity)
             }
 
-            if let maxScrollHeight, alerts.count > 1 {
-                ScrollView(.vertical, showsIndicators: true) {
-                    alertRows
-                }
-                .frame(height: maxScrollHeight)
-            } else {
+            ScrollView(.vertical) {
                 alertRows
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: maxScrollHeight)
+            .clipped()
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: Self.reflowDuration),
+                   value: Set(alerts.map(\.id)))
     }
 
     private var alertRows: some View {
         VStack(spacing: 0) {
             ForEach(Array(orderedAlerts.enumerated()), id: \.element.id) { index, alert in
-                DevReadyPeekRow(alert: alert, actions: actions, isFocused: index == 0,
-                                isPinned: pinnedIDs.contains(alert.id),
-                                titleLineLimit: titleLines[alert.id])
-                if index < orderedAlerts.count - 1 {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.08))
-                        .frame(height: 1)
-                        .padding(.horizontal, 12)
+                VStack(spacing: 0) {
+                    DevReadyPeekRow(alert: alert, actions: actions, isFocused: index == 0,
+                                    isPinned: pinnedIDs.contains(alert.id),
+                                    titleLineLimit: titleLines[alert.id])
+                    if index < orderedAlerts.count - 1 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(height: 1)
+                            .padding(.horizontal, 12)
+                    }
                 }
+                .modifier(PeekRowArrival(reduceMotion: reduceMotion,
+                                         delay: alerts.count > 1 ? Self.reflowDuration : 0))
+                .transition(.identity)
             }
         }
     }
 
     private func accent(for alert: DevReadyAlert) -> Color {
         alert.kind == .waiting ? NotchDesign.devReadyAmber : NotchDesign.devReadyGreen
+    }
+}
+
+/// Once the other rows have made room, fade the arriving row into its space.
+private struct PeekRowArrival: ViewModifier {
+    let reduceMotion: Bool
+    let delay: TimeInterval
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                let animation = reduceMotion ? NotchMotion.reducedReveal()
+                    : NotchMotion.feedback(reduceMotion: false).delay(delay)
+                withAnimation(animation) {
+                    visible = true
+                }
+            }
     }
 }
 
@@ -550,14 +577,18 @@ struct DevReadyPeekRow: View {
     /// a keystroke into an untargetable terminal.
     @ViewBuilder
     private var waitingAnswerRow: some View {
+        let showsControls = canAnswer || (canReply && (alert.parsedQuestion.map { !$0.options.isEmpty && $0.hasOther } ?? false))
+        let messageBottomPad: CGFloat = showsControls ? 0 : NotchContentLayout.waitingMessageBottomPadding
         VStack(alignment: .leading, spacing: 6) {
             if let request = alert.permissionRequest {
                 permissionBody(request)
+                    .padding(.bottom, messageBottomPad)
             } else if let parsed = alert.parsedQuestion, !parsed.options.isEmpty {
                 Text(parsed.headline)
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
+                    .padding(.bottom, messageBottomPad)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let question = alert.questionText {
                 Text(question)
@@ -565,6 +596,7 @@ struct DevReadyPeekRow: View {
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(2)
                     .padding(.horizontal, 12)
+                    .padding(.bottom, messageBottomPad)
             }
             if canAnswer {
                 Group {
@@ -578,7 +610,7 @@ struct DevReadyPeekRow: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
-            } else if canReply, let parsed = alert.parsedQuestion, !parsed.options.isEmpty {
+            } else if canReply, let parsed = alert.parsedQuestion, !parsed.options.isEmpty, parsed.hasOther {
                 fetchOtherReplyButton
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)

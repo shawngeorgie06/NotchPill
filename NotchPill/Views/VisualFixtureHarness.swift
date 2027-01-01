@@ -150,7 +150,7 @@ struct VisualFixtureHarness: View {
                     Color.clear.frame(height: display.metrics.notchHeight)
                     if surface == .notificationWithArtwork {
                         DevReadyPeekListView(alerts: [notification], actions: .noop,
-                                             titleLines: [notification.id: 2])
+                                             titleLines: [notification.id: 2], reduceMotion: reduceMotion)
                             .padding(.top, NotchContentLayout.surfaceTopInset(metrics: display.metrics))
                             .frame(width: layout.size.width,
                                    height: contentHeight,

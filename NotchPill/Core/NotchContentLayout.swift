@@ -161,6 +161,12 @@ enum NotchContentLayout {
     /// The reply (↰) control: a 28pt circle plus its 8pt trailing padding.
     static let replyControlWidth: CGFloat = 36
     static let devReadyMaxVisibleRows = 3
+    static let devReadyHeaderHeight: CGFloat = 18
+    static let devReadyBottomInset: CGFloat = 4
+
+    static func peekViewportHeight(contentHeight: CGFloat, rowCount: Int) -> CGFloat {
+        max(0, contentHeight - (rowCount > 1 ? devReadyHeaderHeight : 0) - devReadyBottomInset)
+    }
     /// Wider than collapsed/hover chips so agent names and subtitles fit
     /// comfortably.
     ///
@@ -476,10 +482,10 @@ enum NotchContentLayout {
     static func devReadyLayout(metrics: NotchMetrics, alerts: [DevReadyAlert],
                                answerEnabled: Bool? = nil) -> NotchContentLayoutMetrics {
         let count = max(1, alerts.count)
-        let headerHeight: CGFloat = count > 1 ? 18 : 0
+        let headerHeight: CGFloat = count > 1 ? devReadyHeaderHeight : 0
         let listHeight = devReadyListHeight(rowCount: count)
         let title = peekTitleLayout(metrics: metrics, alerts: alerts, answerEnabled: answerEnabled)
-        let height = metrics.notchHeight + surfaceTopInset(metrics: metrics) + headerHeight + listHeight + 4
+        let height = metrics.notchHeight + surfaceTopInset(metrics: metrics) + headerHeight + listHeight + devReadyBottomInset
             + titleExtraHeight(alerts: alerts, lines: title.lines)
         return NotchContentLayoutMetrics(
             size: CGSize(width: title.width, height: height),
@@ -555,6 +561,7 @@ enum NotchContentLayout {
         // four diff lines — in place of the one-line question. Fetch option
         // rows can still sit under that body (Allow/Deny, Approve/Revise).
         var extra: CGFloat = sectionSpacing
+        let hasWaitingBody = alert.permissionRequest != nil || hasFetchOptions || alert.questionText != nil
         if let request = alert.permissionRequest {
             let lines = request.isPlan ? request.planPreview.count
                 : max(request.previewLines.count, request.commandPreviewLineLimit)
@@ -564,17 +571,27 @@ enum NotchContentLayout {
         } else if alert.questionText != nil {
             extra += 30
         }
+        var renderedControls = false
         if hasFetchOptions, let parsed {
             if canAnswer {
                 extra += fetchOptionsHeight(parsed, includeOther: parsed.hasOther && canReply)
+                renderedControls = true
             } else if parsed.hasOther && canReply {
                 extra += fetchOtherRowHeight + 6
+                renderedControls = true
             }
         } else if canAnswer {
             extra += 6 + answerButtonHeight + 6
+            renderedControls = true
+        }
+        if hasWaitingBody, !renderedControls {
+            extra += waitingMessageBottomPadding
         }
         return extra
     }
+
+    /// Breathing room beneath a waiting row's message when no button controls follow it.
+    static let waitingMessageBottomPadding: CGFloat = 8
 
     /// Headline above Fetch option rows (`12.5pt` bold, one wrapped line).
     static let fetchQuestionHeadlineHeight: CGFloat = 22

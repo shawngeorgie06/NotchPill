@@ -99,4 +99,23 @@ struct FollowUpReminder: Equatable {
     static func title(for kind: AlertKind) -> String {
         kind == .waiting ? "Still waiting on you" : "You have not looked at this"
     }
+
+    /// Builds a reminder alert that carries explicit reminder identity and
+    /// preserves the original task title as subtitle context.
+    static func makeReminder(from original: DevReadyAlert) -> DevReadyAlert {
+        var reminder = original
+        reminder.id = reminderId(for: original.id)
+        let reminderTitle = title(for: original.kind)
+        let taskContext = original.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        reminder.title = reminderTitle
+        if !taskContext.isEmpty, taskContext != reminderTitle {
+            let existing = original.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existing.isEmpty {
+                reminder.subtitle = taskContext
+            } else if !existing.hasPrefix(taskContext) {
+                reminder.subtitle = "\(taskContext) · \(existing)"
+            }
+        }
+        return reminder
+    }
 }

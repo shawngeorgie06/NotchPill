@@ -308,13 +308,13 @@ struct CompletionFoldingTests {
     }
 
     @MainActor
-    @Test("a session and its subagents fold into one row")
-    func subagentsFoldIntoTheSession() {
+    @Test("repeated completions in one session fold into one row")
+    func repeatedCompletionsFold() {
         let state = NotchState()
         state.enqueueDevReady([
             alert("a", title: "NotchPill"),
-            alert("b", title: "NotchPill", subtitle: "subagent finished · main"),
-            alert("c", title: "NotchPill", subtitle: "subagent finished · main"),
+            alert("b", title: "NotchPill"),
+            alert("c", title: "NotchPill"),
         ])
         #expect(state.devReadyAlerts.count == 1)
         #expect(state.devReadyAlerts.first?.completionCount == 3)
@@ -354,6 +354,16 @@ struct CompletionFoldingTests {
         let newer = alert("b", title: "NotchPill", createdAt: 500)
         #expect(older.folding(newer).createdAt == 500)
         #expect(newer.folding(older).createdAt == 500)
+    }
+
+    @Test("folding keeps a row in its original place while updating recency")
+    func foldingRetainsStackPosition() {
+        let earlier = alert("earlier", title: "Earlier task", createdAt: 100)
+        let later = alert("later", title: "Later task", createdAt: 200)
+        let repeated = alert("repeat", title: "Earlier task", createdAt: 500)
+        let folded = earlier.folding(repeated)
+        #expect(folded.createdAt == 500)
+        #expect(DevReadyAlert.focusOrdered([folded, later]).map(\.id) == ["later", "earlier"])
     }
 
     @Test("a single completion reads exactly as before")
@@ -1853,13 +1863,13 @@ struct WaitingLayoutTests {
         #expect(waiting > finished)
     }
 
-    /// 6 (outer VStack spacing) + 30 (2-line message), with no button row.
-    static let messageOnlyExtra: CGFloat = 36
-    /// …plus the button row: 6 gap + capsule + 6 bottom padding. Derived from the
-    /// capsule constant so resizing the buttons updates the budget with it —
+    /// 6 (outer VStack spacing) + 30 (2-line message) + bottom breathing room, with no button row.
+    static let messageOnlyExtra: CGFloat = 6 + 30 + NotchContentLayout.waitingMessageBottomPadding
+    /// …plus the button row: 6 gap + capsule + 6 bottom padding (replacing message-only bottom padding).
+    /// Derived from the capsule constant so resizing the buttons updates the budget with it —
     /// under-budgeting clips them outside the window, where they stop hit-testing.
     static var withButtonsExtra: CGFloat {
-        messageOnlyExtra + 6 + NotchContentLayout.answerButtonHeight + 6
+        6 + 30 + 6 + NotchContentLayout.answerButtonHeight + 6
     }
 
     @Test("the extra height budgets every gap the row actually renders")
@@ -2389,7 +2399,7 @@ struct DevReadyDedupTests {
         let now = Date()
         let a = DevReadyAlert(title: "proj", subtitle: "finished · main")
         #expect(dedup.shouldSuppress(a, now: now) == false)
-        #expect(dedup.shouldSuppress(a, now: now.addingTimeInterval(13)) == false)
+        #expect(dedup.shouldSuppress(a, now: now.addingTimeInterval(601)) == false)
     }
     @Test("waiting alerts bypass the fingerprint dedup entirely")
     func waitingBypasses() {
@@ -2412,22 +2422,42 @@ struct DevReadyDedupTests {
         #expect(dedup.shouldSuppress(waiting) == false)
         #expect(dedup.shouldSuppress(finished) == false)
     }
-    // REGRESSION: Cursor can run Claude Code as its backend, so one turn fired
-    // Cursor's hook *and* the spawned `claude` process's Stop hook a second
-    // later. Both reported honestly — the Claude hook correctly named Cursor as
-    // the host app — and the pair read as a Claude session never started.
-    @Test("one turn in one app is one peek, even from two agents")
+    @Test("a shared Cursor session correlates hook and database observations")
     func crossAgentSameHostCollapses() {
         var dedup = DevReadyDedup()
         let cursor = DevReadyAlert(title: "Question for you", subtitle: "regenerate the memo?",
                                    source: "Cursor", agent: "cursor",
-                                   bundleId: "com.todesktop.230313mzl4w4u92")
+                                   bundleId: "com.todesktop.230313mzl4w4u92",
+                                   sessionId: "1573ad8b")
         let claude = DevReadyAlert(title: "bid-no-bid", subtitle: "finished · main",
                                    source: "Cursor", agent: "claude-code",
                                    bundleId: "com.todesktop.230313mzl4w4u92",
                                    sessionId: "1573ad8b")
-        #expect(dedup.shouldSuppress(cursor) == false)   // the specific one wins
-        #expect(dedup.shouldSuppress(claude) == true)
+        #expect(dedup.shouldSuppress(cursor, origin: "cursordb") == false)
+        #expect(dedup.shouldSuppress(claude, origin: "signal") == true)
+    }
+
+    // REGRESSION: Cursor can run Claude Code as its backend, so one turn fires
+    // Cursor's hook *and* the spawned `claude` process's Stop hook a second
+    // later — both as signals, with unrelated event id namespaces.
+    @Test("one Cursor turn running Claude suppresses the second signal and later cursordb observation")
+    func cursorHostedClaudeBothSignalsCollapse() {
+        var dedup = DevReadyDedup()
+        let now = Date()
+        let cursorHost = "com.todesktop.230313mzl4w4u92"
+        let cursor = DevReadyAlert(title: "bid", agent: "cursor", bundleId: cursorHost,
+                                   sessionId: "s", eventId: "generation")
+        let claude = DevReadyAlert(title: "bid", agent: "claude-code", bundleId: cursorHost,
+                                   sessionId: "s", eventId: "uuid")
+        let db = DevReadyAlert(title: "bid", agent: "cursor", bundleId: cursorHost,
+                               sessionId: "s")
+        #expect(dedup.shouldSuppress(cursor, origin: "signal", now: now) == false)
+        #expect(dedup.shouldSuppress(claude, origin: "signal", now: now.addingTimeInterval(1)) == true)
+        #expect(dedup.shouldSuppress(db, origin: "cursordb", now: now.addingTimeInterval(4)) == true)
+        // A later turn past the 5s Cursor-backend window is allowed.
+        let laterClaude = DevReadyAlert(title: "bid", agent: "claude-code", bundleId: cursorHost,
+                                        sessionId: "s", eventId: "uuid-2")
+        #expect(dedup.shouldSuppress(laterClaude, origin: "signal", now: now.addingTimeInterval(6)) == false)
     }
 
     // The collapse must not swallow real concurrent work: two Claude Code
@@ -2446,16 +2476,15 @@ struct DevReadyDedupTests {
         #expect(dedup.shouldSuppress(two) == false)
     }
 
-    @Test("a later turn in the same app is not collapsed")
-    func hostWindowExpires() {
+    @Test("unrelated agents sharing a host still appear separately")
+    func sharedHostDoesNotMergeSessions() {
         var dedup = DevReadyDedup()
-        let now = Date()
-        let cursor = DevReadyAlert(title: "Question for you", subtitle: "a",
-                                   source: "Cursor", agent: "cursor", bundleId: "com.cursor")
-        let claude = DevReadyAlert(title: "proj", subtitle: "finished · main",
-                                   source: "Cursor", agent: "claude-code", bundleId: "com.cursor")
-        #expect(dedup.shouldSuppress(cursor, now: now) == false)
-        #expect(dedup.shouldSuppress(claude, now: now.addingTimeInterval(6)) == false)
+        let cursor = DevReadyAlert(title: "Fix playback", agent: "cursor",
+                                   bundleId: "com.todesktop.230313mzl4w4u92", sessionId: "one")
+        let claude = DevReadyAlert(title: "Fix playback", agent: "claude-code",
+                                   bundleId: "com.todesktop.230313mzl4w4u92", sessionId: "two")
+        #expect(dedup.shouldSuppress(cursor, origin: "cursordb") == false)
+        #expect(dedup.shouldSuppress(claude, origin: "signal") == false)
     }
 
     // A peek with no host app (the transcript watcher emits none) has nothing to
@@ -2752,19 +2781,14 @@ struct TranscriptTurnTests {
         #expect(AgentTranscriptProvider.claudeProjectName(fromDirectory: "") == nil)
     }
 
-    @Test("Codex transcript notifications never use the generated w workspace as a title")
-    func codexNotificationTitleUsesUsefulFallback() {
-        #expect(AgentTranscriptProvider.codexFinishedTitle(project: "w", task: "continue")
+    @Test("Codex completion falls back to a readable project or the agent")
+    func codexCompletionTitles() {
+        #expect(AgentTranscriptProvider.codexFinishedTitle(project: "w") == "Codex finished")
+        #expect(AgentTranscriptProvider.codexFinishedTitle(project: "t3-1d047c2a-a4d7c896c839c718")
             == "Codex finished")
-        #expect(AgentTranscriptProvider.codexFinishedTitle(
-            project: "w", task: "Fix the one-letter Codex notification title"
-        ) == "Fix the one-letter Codex notification title")
-        #expect(AgentTranscriptProvider.codexFinishedTitle(project: "NotchPill", task: nil)
-            == "NotchPill")
+        #expect(AgentTranscriptProvider.codexFinishedTitle(project: "NotchPill") == "NotchPill")
     }
 
-    // REGRESSION: a session started in the home directory peeked as the account
-    // name ("shawngeorgie"), which reads like a project nobody has.
     @Test("the home directory is named Home, not the account")
     func homeDirectoryNaming() {
         #expect(name("-Users-me") == "Home")
