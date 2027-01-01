@@ -50,7 +50,7 @@ INPUT="$(cat 2>/dev/null || true)"
 pgrep -x NotchPill >/dev/null 2>&1 || exit 0
 
 json() {
-  printf '%s' "$INPUT" | /usr/bin/python3 -c '
+  printf '%s' "$INPUT" | /usr/bin/python3 -I -c '
 import json, sys
 try:
     root = json.load(sys.stdin)
@@ -88,7 +88,7 @@ esac
 # spurious peek, while the other way silently drops a real question.
 PERMISSION_MODE="$(json permission_mode)"
 if [[ -z "$PERMISSION_MODE" ]]; then
-  PERMISSION_MODE="$(/usr/bin/python3 -c '
+  PERMISSION_MODE="$(/usr/bin/python3 -I -c '
 import json, os, sys
 for name in ("settings.local.json", "settings.json"):
     path = os.path.expanduser("~/.claude/" + name)
@@ -124,7 +124,7 @@ SESSION_ID="$(json session_id)"
 # Overridable so the round trip can be tested without guessing the id — the
 # whole point of this hook is a channel that silently doing nothing looks
 # exactly like, so it has to be exercised end to end.
-REQUEST_ID="${NOTCHPILL_REQUEST_ID:-$(/usr/bin/python3 -c 'import uuid; print(uuid.uuid4().hex)')}"
+REQUEST_ID="${NOTCHPILL_REQUEST_ID:-$(/usr/bin/python3 -I -c 'import uuid; print(uuid.uuid4().hex)')}"
 
 mkdir -p "$DECISION_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
@@ -149,7 +149,7 @@ export NOTCHPILL_PERMISSION_JSON="$INPUT"
 # a missed peek must cost you one ordinary prompt, not a wedged agent.
 # Only an answer that names this request counts, whatever the file is called.
 decision() {
-  /usr/bin/python3 -c '
+  /usr/bin/python3 -I -c '
 import json, sys
 try:
     root = json.load(open(sys.argv[1]))
@@ -180,7 +180,7 @@ case "$VERDICT" in
   *) exit 0 ;;
 esac
 
-/usr/bin/python3 -c '
+/usr/bin/python3 -I -c '
 import json, sys
 decision, reason = sys.argv[1], sys.argv[2]
 out = {"hookSpecificOutput": {"hookEventName": "PreToolUse",

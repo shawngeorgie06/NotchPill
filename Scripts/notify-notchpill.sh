@@ -59,7 +59,7 @@ case "$AGENT_LOWER:$TITLE" in
     ;;
 esac
 
-ALERT_ID="$(/usr/bin/python3 - <<'PY'
+ALERT_ID="$(/usr/bin/python3 -I - <<'PY'
 import uuid
 print(uuid.uuid4())
 PY
@@ -80,7 +80,7 @@ if [[ "$AGENT_PID" =~ ^[0-9]+$ ]]; then
 fi
 
 FILE="${SIGNAL_DIR}/dev-ready-${ALERT_ID}.json"
-/usr/bin/python3 - "${TITLE}" "${SUBTITLE}" "${SOURCE}" "${BUNDLE_ID}" "${AGENT}" "${ALERT_ID}" "${FILE}" "${KIND}" "${MESSAGE}" "${SESSION_ID}" "${ANSWERS}" "${DELIVERY}" "${REQUEST_ID}" "${PERMISSION_JSON}" "${AGENT_PID}" "${AGENT_STARTED}" <<'PY'
+/usr/bin/python3 -I - "${TITLE}" "${SUBTITLE}" "${SOURCE}" "${BUNDLE_ID}" "${AGENT}" "${ALERT_ID}" "${FILE}" "${KIND}" "${MESSAGE}" "${SESSION_ID}" "${ANSWERS}" "${DELIVERY}" "${REQUEST_ID}" "${PERMISSION_JSON}" "${AGENT_PID}" "${AGENT_STARTED}" <<'PY'
 import json, os, pathlib, sys, time
 
 (title, subtitle, source, bundle_id, agent, alert_id, path, kind, message,

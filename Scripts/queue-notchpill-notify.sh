@@ -42,7 +42,7 @@ case "$SCOPE" in
     ;;
 esac
 
-python3 - "${TITLE}" "${SUBTITLE}" "${SOURCE}" "${BUNDLE_ID}" "${AGENT}" "${FILE}" <<'PY'
+python3 -I - "${TITLE}" "${SUBTITLE}" "${SOURCE}" "${BUNDLE_ID}" "${AGENT}" "${FILE}" <<'PY'
 import json, pathlib, sys, time
 
 title, subtitle, source, bundle_id, agent, path = sys.argv[1:7]

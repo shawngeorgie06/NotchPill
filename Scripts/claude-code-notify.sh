@@ -28,7 +28,7 @@ json_field() {
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$INPUT" | jq -r --arg k "$key" '.[$k] // empty' 2>/dev/null || true
   else
-    printf '%s' "$INPUT" | /usr/bin/python3 -c "import json,sys
+    printf '%s' "$INPUT" | /usr/bin/python3 -I -c "import json,sys
 try: print(json.load(sys.stdin).get('$key','') or '')
 except Exception: pass" 2>/dev/null || true
   fi
@@ -112,7 +112,7 @@ fi
 
 # The child dispatch and last assistant id must come from the child file.
 if [[ -r "$TRANSCRIPT" ]]; then
-  META="$(/usr/bin/python3 - "$TRANSCRIPT" "$EVENT" <<'PY'
+  META="$(/usr/bin/python3 -I - "$TRANSCRIPT" "$EVENT" <<'PY'
 import json, sys
 
 def records(data):

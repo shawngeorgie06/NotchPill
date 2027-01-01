@@ -8,7 +8,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "==> Downloading latest NotchPill release…"
-ZIP_URL="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | python3 -c "
+ZIP_URL="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | python3 -I -c "
 import json, sys
 data = json.load(sys.stdin)
 for asset in data.get('assets', []):

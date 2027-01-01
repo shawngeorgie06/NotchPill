@@ -146,7 +146,7 @@ claude_apply() {
   local b; b="$(backup "$settings")" || { failed "Claude Code — $settings was left as it was: it could not be backed up"; return 0; }
   MODE="$MODE" HOOK="$SCRIPTS/claude-code-notify.sh" \
     PERMISSION_HOOK="$SCRIPTS/claude-code-permission.sh" SETTINGS="$settings" \
-    /usr/bin/python3 - <<'PY' || { failed "Claude Code — $settings was left as it was"; return 0; }
+    /usr/bin/python3 -I - <<'PY' || { failed "Claude Code — $settings was left as it was"; return 0; }
 import json, os, pathlib, shlex
 exec(os.environ["OURS_PY"])
 settings = pathlib.Path(os.environ["SETTINGS"])
@@ -219,7 +219,7 @@ codex_apply() {
 
   # Strip our previous hooks and their trust entries before re-adding, so this is
   # idempotent and `--uninstall` is just the strip.
-  MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" BACKUP="$b" /usr/bin/python3 - <<'PY' || { failed "Codex — $config was left as it was"; return 0; }
+  MODE="$MODE" HOOK="$SCRIPTS/codex-notify.sh" CONFIG="$config" BACKUP="$b" /usr/bin/python3 -I - <<'PY' || { failed "Codex — $config was left as it was"; return 0; }
 import json, os, pathlib, re, shlex
 exec(os.environ["OURS_PY"])
 config = pathlib.Path(os.environ["CONFIG"])
@@ -480,7 +480,7 @@ PY
     warn "  they will NOT run until trusted; see docs/CODEX-HOOK.md"
     return
   fi
-  CODEX="$codex" CONFIG="$config" HOOK="$SCRIPTS/codex-notify.sh" /usr/bin/python3 - <<'PY' || { failed "Codex — hooks written, but trusting them failed, so they will not run"; return 0; }
+  CODEX="$codex" CONFIG="$config" HOOK="$SCRIPTS/codex-notify.sh" /usr/bin/python3 -I - <<'PY' || { failed "Codex — hooks written, but trusting them failed, so they will not run"; return 0; }
 import json, os, pathlib, re, shlex, subprocess, threading
 exec(os.environ["OURS_PY"])
 codex, config = os.environ["CODEX"], pathlib.Path(os.environ["CONFIG"])
@@ -553,7 +553,7 @@ cursor_apply() {
   if [[ "$MODE" == "uninstall" ]]; then
     if [[ -f "$json" ]]; then
       backup "$json" >/dev/null || { failed "Cursor — $json was left as it was: it could not be backed up"; return 0; }
-      /usr/bin/python3 - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
+      /usr/bin/python3 -I - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
 import json, os, pathlib, sys
 exec(os.environ["OURS_PY"])
 p = pathlib.Path(sys.argv[1])
@@ -574,7 +574,7 @@ PY
   fi
 
   local b; b="$(backup "$json")" || { failed "Cursor — $json was left as it was: it could not be backed up"; return 0; }
-  /usr/bin/python3 - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
+  /usr/bin/python3 -I - "$json" <<'PY' || { failed "Cursor — $json was left as it was"; return 0; }
 import json, os, pathlib, sys
 exec(os.environ["OURS_PY"])
 p = pathlib.Path(sys.argv[1])
@@ -610,7 +610,7 @@ PY
 # ── status ────────────────────────────────────────────────────────────────────
 # Reads the commands the way the installer does, so both agree on what is ours.
 has_our_hooks() {
-  [[ -f "$1" ]] && /usr/bin/python3 - "$1" <<'PY' 2>/dev/null
+  [[ -f "$1" ]] && /usr/bin/python3 -I - "$1" <<'PY' 2>/dev/null
 import json, os, pathlib, re, sys
 exec(os.environ["OURS_PY"])
 def commands(value):
